@@ -51,7 +51,7 @@ The Lightning Network needs **fast, reliable, discoverable** nodes for efficient
 
 | Platform                       | Type            | LND | CLN | Installation Method                                                                                                                |
 | :----------------------------- | :-------------- | :-: | :-: | :--------------------------------------------------------------------------------------------------------------------------------- |
-| **Umbrel** (umbrelOS 1.0+)     | Docker App      | ✅  | ✅  | **Native Umbrel App** ([Community App Store](https://github.com/Tunnelsats/ts-umbrel-app) / Official Review Pending)               |
+| **Umbrel** (umbrelOS 1.0+)     | Docker App      | ✅  | ✅  | **Native Umbrel App** ([Official Umbrel App Store](https://apps.umbrel.com/app/tunnelsats) & [Community App Store](https://github.com/Tunnelsats/ts-umbrel-app)) |
 | **StartOS** (StartOS 0.4.0+)   | Service Package | ✅  | ✅  | **Native StartOS Package** ([Start9 Community Registry](https://marketplace.start9.com/?registry=https%3A%2F%2Fcommunity-registry.start9.com%2F) / [package source](https://github.com/Start9-Community/tunnelsats-startos); also supports Eclair) |
 | **RaspiBlitz** (v1.11+)        | Systemd         | ✅  | ✅  | **SSH Menu** (`SUBSCRIBE > TunnelSats` on v1.12+) / Host Script (`tunnelsats.sh --managed raspiblitz`)                             |
 | **Bare Metal** (Debian/Ubuntu) | Systemd         | ✅  | ✅  | Host Script (`tunnelsats.sh --managed baremetal`)                                                                                  |
@@ -60,6 +60,7 @@ The Lightning Network needs **fast, reliable, discoverable** nodes for efficient
 > ℹ️ **Security Architecture Note**:
 > The `tunnelsats.sh` bash installer is designed for bare-metal / systemd nodes (RaspiBlitz, RaspiBolt, MiniBolt, myNode).
 > Due to the strict container sandboxing and security infrastructure of **Umbrel** and **StartOS**, manual host script execution is unsupported on those platforms - please use their respective native App / Service installations.
+> On Umbrel, install **TunnelSats** from the [Official Umbrel App Store](https://apps.umbrel.com/app/tunnelsats) (Sandboxed Secure Mode) or **TunnelSats (Community)** from the [Community App Store](https://github.com/Tunnelsats/ts-umbrel-app) (Automatic Mode). Do not run both editions simultaneously; see the [Umbrel setup guide](https://tunnelsats.com/guide?os=umbrel).
 > On StartOS, install the native TunnelSats package from the [Start9 Community Registry](https://marketplace.start9.com/?registry=https%3A%2F%2Fcommunity-registry.start9.com%2F) ([package source](https://github.com/Start9-Community/tunnelsats-startos)). The earlier gateway-based StartOS setup (**System > Gateways**) is end-of-life; see the [migration steps](https://tunnelsats.com/faq#how-do-i-move-from-the-system-gateways-setup-to-the-startos-package).
 
 See [scripts/README.md](./scripts/) for detailed compatibility info.

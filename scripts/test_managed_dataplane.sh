@@ -4346,8 +4346,41 @@ for um_profile in baremetal raspiblitz mynode; do
     preflight "$fx" "TS_OPT_PROFILE=${um_profile};"
     assert_json "$doc" '[d["exit_code"], d["errors"][0]["code"]]' '[7, "E_PLATFORM_UNSUPPORTED"]' \
         "17f: ts_m_install_preflight (${um_profile}) refuses /opt/umbreld/package.json with E_PLATFORM_UNSUPPORTED (exit 7)"
+    assert_contains "$doc" "Official Umbrel App Store" \
+        "17f: ts_m_install_preflight (${um_profile}) mentions Official Umbrel App Store"
+    assert_contains "$doc" "https://apps.umbrel.com/app/tunnelsats" \
+        "17f: ts_m_install_preflight (${um_profile}) points to Official Umbrel App Store URL"
+    assert_contains "$doc" "Community App Store" \
+        "17f: ts_m_install_preflight (${um_profile}) mentions Community App Store"
     assert_contains "$doc" "https://github.com/Tunnelsats/ts-umbrel-app" \
-        "17f: ts_m_install_preflight (${um_profile}) points to native TunnelSats Umbrel app"
+        "17f: ts_m_install_preflight (${um_profile}) points to Community App Store URL"
+    assert_contains "$doc" "https://tunnelsats.com/guide?os=umbrel" \
+        "17f: ts_m_install_preflight (${um_profile}) points to Umbrel setup guide"
+    assert_not_contains "$doc" "PR #4919" \
+        "17f: ts_m_install_preflight (${um_profile}) does not mention stale PR #4919"
+    assert_not_contains "$doc" "review pending" \
+        "17f: ts_m_install_preflight (${um_profile}) does not say review pending"
+done
+
+for um_profile in baremetal raspiblitz mynode; do
+    run_snippet "$fx" "TS_JSON=1; TS_COMMAND=adopt; TS_OUT_FD=1; TS_OPT_PROFILE=${um_profile}; ts_m_adopt_preflight"
+    doc=$(printf '%s\n' "$SN_OUT" | grep '^{"contract"' || true)
+    assert_json "$doc" '[d["exit_code"], d["errors"][0]["code"]]' '[7, "E_PLATFORM_UNSUPPORTED"]' \
+        "17f: ts_m_adopt_preflight (${um_profile}) refuses /opt/umbreld/package.json with E_PLATFORM_UNSUPPORTED (exit 7)"
+    assert_contains "$doc" "Official Umbrel App Store" \
+        "17f: ts_m_adopt_preflight (${um_profile}) mentions Official Umbrel App Store"
+    assert_contains "$doc" "https://apps.umbrel.com/app/tunnelsats" \
+        "17f: ts_m_adopt_preflight (${um_profile}) points to Official Umbrel App Store URL"
+    assert_contains "$doc" "Community App Store" \
+        "17f: ts_m_adopt_preflight (${um_profile}) mentions Community App Store"
+    assert_contains "$doc" "https://github.com/Tunnelsats/ts-umbrel-app" \
+        "17f: ts_m_adopt_preflight (${um_profile}) points to Community App Store URL"
+    assert_contains "$doc" "https://tunnelsats.com/guide?os=umbrel" \
+        "17f: ts_m_adopt_preflight (${um_profile}) points to Umbrel setup guide"
+    assert_not_contains "$doc" "PR #4919" \
+        "17f: ts_m_adopt_preflight (${um_profile}) does not mention stale PR #4919"
+    assert_not_contains "$doc" "review pending" \
+        "17f: ts_m_adopt_preflight (${um_profile}) does not say review pending"
 done
 
 run_snippet "$fx" "$rb_env export TMPDIR='$fx/tmp'; parse_args --json install --managed baremetal --non-interactive --yes --config '$TMP_ROOT/fx/render/sub.conf'"
@@ -4355,8 +4388,20 @@ doc=$(printf '%s\n' "$SN_OUT" | grep '^{"contract"' || true)
 assert_equals "7" "$SN_RC" "17f: install --managed baremetal on /opt/umbreld/package.json exits 7"
 assert_json "$doc" '[d["ok"], d["exit_code"], d["errors"][0]["code"]]' '[false, 7, "E_PLATFORM_UNSUPPORTED"]' \
     "17f: install --managed baremetal on /opt/umbreld/package.json returns E_PLATFORM_UNSUPPORTED"
+assert_contains "$doc" "Official Umbrel App Store" \
+    "17f: install --managed baremetal on /opt/umbreld/package.json mentions Official Umbrel App Store"
+assert_contains "$doc" "https://apps.umbrel.com/app/tunnelsats" \
+    "17f: install --managed baremetal on /opt/umbreld/package.json mentions https://apps.umbrel.com/app/tunnelsats"
+assert_contains "$doc" "Community App Store" \
+    "17f: install --managed baremetal on /opt/umbreld/package.json mentions Community App Store"
 assert_contains "$doc" "https://github.com/Tunnelsats/ts-umbrel-app" \
     "17f: install --managed baremetal on /opt/umbreld/package.json mentions https://github.com/Tunnelsats/ts-umbrel-app"
+assert_contains "$doc" "https://tunnelsats.com/guide?os=umbrel" \
+    "17f: install --managed baremetal on /opt/umbreld/package.json mentions Umbrel setup guide"
+assert_not_contains "$doc" "PR #4919" \
+    "17f: install --managed baremetal on /opt/umbreld/package.json does not mention stale PR #4919"
+assert_not_contains "$doc" "review pending" \
+    "17f: install --managed baremetal on /opt/umbreld/package.json does not say review pending"
 if [[ ! -e "$fx/fs/etc/tunnelsats/managed.json" ]]; then
     pass "17f: install --managed baremetal on /opt/umbreld/package.json writes no managed inventory"
 else
@@ -4368,8 +4413,20 @@ doc=$(printf '%s\n' "$SN_OUT" | grep '^{"contract"' || true)
 assert_equals "7" "$SN_RC" "17f: adopt --managed baremetal on /opt/umbreld/package.json exits 7"
 assert_json "$doc" '[d["ok"], d["exit_code"], d["errors"][0]["code"]]' '[false, 7, "E_PLATFORM_UNSUPPORTED"]' \
     "17f: adopt --managed baremetal on /opt/umbreld/package.json returns E_PLATFORM_UNSUPPORTED"
+assert_contains "$doc" "Official Umbrel App Store" \
+    "17f: adopt --managed baremetal on /opt/umbreld/package.json mentions Official Umbrel App Store"
+assert_contains "$doc" "https://apps.umbrel.com/app/tunnelsats" \
+    "17f: adopt --managed baremetal on /opt/umbreld/package.json mentions https://apps.umbrel.com/app/tunnelsats"
+assert_contains "$doc" "Community App Store" \
+    "17f: adopt --managed baremetal on /opt/umbreld/package.json mentions Community App Store"
 assert_contains "$doc" "https://github.com/Tunnelsats/ts-umbrel-app" \
     "17f: adopt --managed baremetal on /opt/umbreld/package.json mentions https://github.com/Tunnelsats/ts-umbrel-app"
+assert_contains "$doc" "https://tunnelsats.com/guide?os=umbrel" \
+    "17f: adopt --managed baremetal on /opt/umbreld/package.json mentions Umbrel setup guide"
+assert_not_contains "$doc" "PR #4919" \
+    "17f: adopt --managed baremetal on /opt/umbreld/package.json does not mention stale PR #4919"
+assert_not_contains "$doc" "review pending" \
+    "17f: adopt --managed baremetal on /opt/umbreld/package.json does not say review pending"
 if [[ ! -e "$fx/fs/etc/tunnelsats/managed.json" ]]; then
     pass "17f: adopt --managed baremetal on /opt/umbreld/package.json writes no managed inventory"
 else

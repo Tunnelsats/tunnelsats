@@ -1159,14 +1159,16 @@ ts_has_umbrel_marker() {
     return 1
 }
 
+TS_UMBREL_UNSUPPORTED_MSG="Umbrel is not supported by tunnelsats.sh (detected: umbrel); install the native TunnelSats Umbrel app via the Official Umbrel App Store (https://apps.umbrel.com/app/tunnelsats) or Community App Store (https://github.com/Tunnelsats/ts-umbrel-app); see https://tunnelsats.com/guide?os=umbrel"
+
 reject_umbrel_platform() {
     if [[ "${PLATFORM:-}" == "umbrel" ]] || [[ "${TS_OPT_PLATFORM:-}" == "umbrel" ]] || \
        ts_has_umbrel_marker "${TS_FS_ROOT:-}"; then
         echo "" >&2
         print_error "Umbrel is not supported by tunnelsats.sh. Please install the native TunnelSats app:"
-        echo -e "  - Community App Store (umbrelOS 1.0+): ${BLUE}https://github.com/Tunnelsats/ts-umbrel-app${NC}" >&2
-        echo -e "  - Official Umbrel App Store: review pending (PR #4919)" >&2
-        echo -e "  - Setup Guide: ${BLUE}https://tunnelsats.com/guide${NC}" >&2
+        echo -e "  - Official Umbrel App Store (umbrelOS 1.0+, Secure Mode): ${BLUE}https://apps.umbrel.com/app/tunnelsats${NC}" >&2
+        echo -e "  - Community App Store (umbrelOS 1.0+, Automatic Mode): ${BLUE}https://github.com/Tunnelsats/ts-umbrel-app${NC}" >&2
+        echo -e "  - Setup Guide: ${BLUE}https://tunnelsats.com/guide?os=umbrel${NC}" >&2
         echo "" >&2
         exit 1
     fi
@@ -8682,7 +8684,7 @@ ts_m_install_preflight() {
     fi
     case "$profile:$guess" in
         *:umbrel)
-            ts_fail 7 E_PLATFORM_UNSUPPORTED refused "Umbrel is not supported by tunnelsats.sh (detected: umbrel); install the native TunnelSats Umbrel app (https://github.com/Tunnelsats/ts-umbrel-app, https://tunnelsats.com/guide)"
+            ts_fail 7 E_PLATFORM_UNSUPPORTED refused "$TS_UMBREL_UNSUPPORTED_MSG"
             ;;
         baremetal:|raspiblitz:raspiblitz|mynode:mynode) ;;
         baremetal:raspiblitz)
@@ -9200,7 +9202,7 @@ cmd_install_managed() {
         *) ts_usage_error "--managed requires a profile for install (baremetal, raspiblitz or mynode)" ;;
     esac
     if ts_has_umbrel_marker "$TS_FS_ROOT"; then
-        ts_fail 7 E_PLATFORM_UNSUPPORTED refused "Umbrel is not supported by tunnelsats.sh (detected: umbrel); install the native TunnelSats Umbrel app (https://github.com/Tunnelsats/ts-umbrel-app, https://tunnelsats.com/guide)"
+        ts_fail 7 E_PLATFORM_UNSUPPORTED refused "$TS_UMBREL_UNSUPPORTED_MSG"
     fi
     ts_m_lifecycle_lock
     if [[ "$TS_JSON" -ne 1 ]]; then
@@ -9373,7 +9375,7 @@ ts_m_adopt_preflight() {
     fi
     case "$profile:$guess" in
         *:umbrel)
-            ts_fail 7 E_PLATFORM_UNSUPPORTED refused "Umbrel is not supported by tunnelsats.sh (detected: umbrel); install the native TunnelSats Umbrel app (https://github.com/Tunnelsats/ts-umbrel-app, https://tunnelsats.com/guide)"
+            ts_fail 7 E_PLATFORM_UNSUPPORTED refused "$TS_UMBREL_UNSUPPORTED_MSG"
             ;;
         baremetal:|raspiblitz:raspiblitz|mynode:mynode) ;;
         baremetal:raspiblitz)
@@ -9542,7 +9544,7 @@ cmd_adopt_managed() {
         *) ts_usage_error "--managed requires a profile for adopt (baremetal, raspiblitz or mynode)" ;;
     esac
     if ts_has_umbrel_marker "$TS_FS_ROOT"; then
-        ts_fail 7 E_PLATFORM_UNSUPPORTED refused "Umbrel is not supported by tunnelsats.sh (detected: umbrel); install the native TunnelSats Umbrel app (https://github.com/Tunnelsats/ts-umbrel-app, https://tunnelsats.com/guide)"
+        ts_fail 7 E_PLATFORM_UNSUPPORTED refused "$TS_UMBREL_UNSUPPORTED_MSG"
     fi
     ts_m_lifecycle_lock
     if [[ "$TS_JSON" -ne 1 ]]; then

@@ -58,7 +58,7 @@ We are iteratively validating `tunnelsats.sh` across various Node OS platforms. 
 
 | Hardware/Platform | Node OS              | OS Version         | Host Script (`tunnelsats.sh`) |                       Native App / Package                       |
 | :---------------- | :------------------- | :----------------- | :---------------------------: | :--------------------------------------------------------------: |
-| Raspberry Pi / PC | **Umbrel**           | umbrelOS 1.0+      |     N/A (Use Native App)      | ✅ Native Umbrel App (Community Store / Official Review Pending) |
+| Raspberry Pi / PC | **Umbrel**           | umbrelOS 1.0+      |     N/A (Use Native App)      | ✅ Native Umbrel App (Official App Store & Community App Store) |
 | Any Hardware      | **StartOS (Start9)** | 0.4.0+             |   N/A (Use Native Package)    |   ✅ Native StartOS Package (Start9 Community Registry)   |
 | Raspberry Pi      | **RaspiBlitz**       | v1.11.x+           |         ✅ Supported          |    ✅ Built-in SSH Menu (`SUBSCRIBE > TunnelSats` on v1.12+)     |
 | PC / VPS          | **Bare Metal**       | Debian 12 / Ubuntu |         ✅ Supported          |                               N/A                                |
@@ -90,7 +90,7 @@ Your feedback directly translates into better stability for the entire community
 If you run into issues or have questions:
 
 1.  **Telegram Group**: [tunnelsats.com/join-telegram](https://tunnelsats.com/join-telegram) - Quickest way to get community help.
-2.  **Guide**: [guide.tunnelsats.com](https://guide.tunnelsats.com) - Detailed manual setup instructions.
+2.  **Guide**: [tunnelsats.com/guide](https://tunnelsats.com/guide) - Detailed manual setup instructions.
 3.  **Bot**: [t.me/TunnelSatsBot](https://t.me/TunnelSatsBot) - Check your clearnet connection speed and tools.
 
 ---
