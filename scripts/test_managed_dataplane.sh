@@ -462,16 +462,19 @@ table inet tunnelsats {
 	chain out {
 		type route hook output priority mangle; policy accept;
 		meta mark and 0xff000000 == 0x02000000 return
+		ct state established,related ct direction reply ct mark and 0xff000000 == 0x04000000 return
 		ct state new socket cgroupv2 level 1 "tunnelsats.slice" fib daddr type != local ip daddr != @lan4 ct mark set ct mark and 0x00ffffff or 0x01000000
 		socket cgroupv2 level 1 "tunnelsats.slice" fib daddr type != local ip daddr != @lan4 meta mark set meta mark and 0x00ffffff or 0x01000000
 		ct mark and 0xff000000 == 0x01000000 meta mark set meta mark and 0x00ffffff or 0x01000000
 	}
 	chain out6 {
 		type filter hook output priority filter; policy accept;
+		ct state established,related ct direction reply ct mark and 0xff000000 == 0x04000000 return
 		socket cgroupv2 level 1 "tunnelsats.slice" ip6 daddr != @lan6 counter drop
 	}
 	chain kill {
 		type filter hook postrouting priority filter; policy accept;
+		ct state established,related ct direction reply ct mark and 0xff000000 == 0x04000000 return
 		meta mark and 0xff000000 == 0x01000000 oifname != "tunnelsatsv2" fib daddr type != local ip daddr != @lan4 counter drop
 		ct mark and 0xff000000 == 0x01000000 oifname != "tunnelsatsv2" fib daddr type != local ip daddr != @lan4 counter drop
 	}
@@ -484,16 +487,52 @@ table inet tunnelsats {
 		iifname "tunnelsatsv2" ct state established,related accept
 		iifname "tunnelsatsv2" tcp dport 9735 accept
 		iifname "tunnelsatsv2" counter drop
+		iifname != "lo" iifname != "tunnelsatsv2" socket cgroupv2 level 1 "tunnelsats.slice" ip saddr != @lan4 tcp dport { 9735, 9736 } counter drop
+		iifname != "lo" iifname != "tunnelsatsv2" socket cgroupv2 level 1 "tunnelsats.slice" ip6 saddr != @lan6 tcp dport { 9735, 9736 } counter drop
+		iifname != "lo" iifname != "tunnelsatsv2" ct state new socket cgroupv2 level 1 "tunnelsats.slice" tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x04000000
 	}
 }
 EOF
 )
 assert_equals "$expected_ruleset" "$SN_OUT" "Ruleset: the corrected design as one transaction (add, delete, define)"
+assert_equals "3" "$(printf '%s\n' "$SN_OUT" | grep -c 'ct state established,related ct direction reply ct mark and 0xff000000 == 0x04000000 return')" \
+    "Ruleset: symmetric reply-only 0x04000000 bypass present in out, out6, and kill"
+assert_contains "$SN_OUT" 'iifname != "lo" iifname != "tunnelsatsv2" socket cgroupv2 level 1 "tunnelsats.slice" ip saddr != @lan4 tcp dport { 9735, 9736 } counter drop' \
+    "Ruleset: chain in drops direct non-LAN IPv4 inbound P2P traffic before TCP SYN-ACK"
+assert_contains "$SN_OUT" 'iifname != "lo" iifname != "tunnelsatsv2" socket cgroupv2 level 1 "tunnelsats.slice" ip6 saddr != @lan6 tcp dport { 9735, 9736 } counter drop' \
+    "Ruleset: chain in drops direct non-LAN IPv6 inbound P2P traffic before TCP SYN-ACK"
+assert_contains "$SN_OUT" 'iifname != "lo" iifname != "tunnelsatsv2" ct state new socket cgroupv2 level 1 "tunnelsats.slice" tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x04000000' \
+    "Ruleset: chain in marks non-loopback, non-tunnel, non-P2P inbound TCP connections with 0x04000000"
 
 run_snippet "$fx" 'ts_m_render_ruleset "system.slice" 1 | grep -c "socket cgroupv2 level 1 \"system.slice\""'
-assert_equals "3" "$SN_OUT" "Ruleset: the probe variant references the given cgroup in all three slice rules"
+assert_equals "6" "$SN_OUT" "Ruleset: the probe variant references the given cgroup in all six slice rules"
 run_snippet "$fx" 'ts_m_render_ruleset "bad\"slice" 1'
 assert_equals "1" "$SN_RC" "Ruleset: a cgroup path with a quote is refused"
+run_snippet "$fx" 'ts_m_render_ruleset "" 1 "9735, 9736, 9737"'
+assert_equals "0" "$SN_RC" "Ruleset: custom P2P port exclusion list renders cleanly"
+assert_contains "$SN_OUT" 'tcp dport { 9735, 9736, 9737 } counter drop' "Ruleset: chain in drops extra configured P2P ports from non-LAN sources"
+assert_contains "$SN_OUT" 'tcp dport != { 9735, 9736, 9737 }' "Ruleset: chain in excludes extra configured P2P ports from TS_M_REPLY_MARK"
+run_snippet "$fx" 'ts_m_render_ruleset "" 1 "failclosed:9735, 9736, 9737"'
+assert_equals "0" "$SN_RC" "Ruleset: failclosed P2P port list renders cleanly"
+assert_contains "$SN_OUT" 'tcp dport { 9735, 9736, 9737 } counter drop' "Ruleset: failclosed mode keeps non-LAN P2P drop rules"
+assert_not_contains "$SN_OUT" 'ct mark set ct mark and 0x00ffffff or 0x04000000' "Ruleset: failclosed mode omits TS_M_REPLY_MARK marking rule in chain in"
+assert_equals "5" "$(printf '%s\n' "$SN_OUT" | grep -c 'socket cgroupv2 level 1 "tunnelsats.slice"')" "Ruleset: failclosed mode has 5 slice rules"
+run_snippet "$fx" 'ts_m_render_ruleset "" 1 "9735; drop"'
+assert_equals "1" "$SN_RC" "Ruleset: invalid P2P port list syntax is refused"
+run_snippet "$fx" 'ts_m_render_ruleset "" 1 "70000"'
+assert_equals "1" "$SN_RC" "Ruleset: out-of-range P2P port (>65535) is refused"
+
+run_snippet "$fx" 'ts_m_killswitch_apply baremetal lnd lnd.service 1001 0 >/dev/null
+TS_V_ID=(); TS_V_CLASS=(); TS_V_RESULT=(); TS_V_DETAIL=(); TS_M_ATT_SLICE_ID=""
+ts_v_check_slice
+printf "%s:%s\n" "${TS_V_RESULT[0]}" "${TS_V_DETAIL[0]}"
+sed -i "0,/socket cgroupv2 level 1 \"tunnelsats.slice\"/s//socket cgroupv2 level 1 99999/" "$STUB_STATE/nft_table"
+TS_V_ID=(); TS_V_CLASS=(); TS_V_RESULT=(); TS_V_DETAIL=(); TS_M_ATT_SLICE_ID=""
+ts_v_check_slice
+printf "%s:%s\n" "${TS_V_RESULT[0]}" "${TS_V_DETAIL[0]}"'
+assert_contains "$SN_OUT" "pass:tunnelsats.slice id " "Slice check: passes when all 6 slice rules name tunnelsats.slice"
+assert_contains "$SN_OUT" "named by all 6 slice rules" "Slice check: pass detail confirms all 6 slice rules"
+assert_contains "$SN_OUT" "fail:the rules name tunnelsats.slice 5 of 6 times" "Slice check: fails when 1 of 6 slice rules degrades to a numeric cgroup id"
 
 run_snippet "$fx" 'ts_m_render_killswitch_unit lnd.service 1001'
 assert_contains "$SN_OUT" "Type=oneshot" "Kill switch unit: oneshot"
@@ -2103,7 +2142,7 @@ assert_equals "unsafe:skip: not run: emergency rules are present (the verifier r
 assert_equals "" "$(grep -E 'egress4|send 6' "$fx/state/calls" || true)" "verify: no echo or IPv6 probe unit is started"
 run_snippet "$fx" "$human_env cmd_verify"
 assert_contains "$SN_OUT" "Emergency block active: Lightning clearnet traffic blocked, Tor and the local network keep working" "verify (human): emergency text"
-assert_contains "$SN_OUT" "Tool: tunnelsats.sh v3.5.0 (" "verify (human): managed output includes Tool version and sha256 prefix"
+assert_contains "$SN_OUT" "Tool: tunnelsats.sh v3.5.1 (" "verify (human): managed output includes Tool version and sha256 prefix"
 printf 'cgroup /tunnelsats.slice/run-u1.service\nsend 198.18.2.1 sent\n' > "$fx/state/probe_send4"
 verify_doc ""
 assert_json "$doc" '[d["verdict"], d["emergency_block"]]' '["unsafe", true]' "verify: under the emergency block a kill switch datagram that leaves is unsafe"
@@ -2259,7 +2298,7 @@ assert_json "$doc" '[e["code"] + ":" + e["class"] for e in d["errors"]]' '["E_UN
 run_snippet "$fx" "$human_env cmd_verify"
 assert_contains "$SN_OUT" "Standard install: the tunnel is up (handshake 20 s ago) and its kill switch is active while the tunnel stays up. Managed mode keeps it armed across restarts: see https://github.com/Tunnelsats/tunnelsats/blob/main/docs/managed-mode.md." \
     "verify (human): standard install text"
-assert_contains "$SN_OUT" "Tool: tunnelsats.sh v3.5.0 (" "verify (human): standard install output includes Tool version and sha256 prefix"
+assert_contains "$SN_OUT" "Tool: tunnelsats.sh v3.5.1 (" "verify (human): standard install output includes Tool version and sha256 prefix"
 assert_not_contains "$SN_OUT" "Not protected" "verify (human): a standard install with blocked IPv6 is not called not protected"
 
 # Standard install where an IPv6 datagram leaves the host: reported as unsafe (exit 4, E_IPV6_PROBE)
@@ -2690,6 +2729,163 @@ mkdir -p "$fx/fs/home/bitcoin/.lnd"
 printf 'listen=0.0.0.0:9736\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
 preflight "$fx"
 assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: Lightning listening on another port than 9735 is refused"
+fx=$(preflight_fixture extra-port)
+mkdir -p "$fx/fs/home/bitcoin/.lnd"
+printf 'listen=0.0.0.0:9735\nlisten=0.0.0.0:9737\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: extra non-loopback P2P listener (9737 alongside 9735) is refused"
+assert_contains "$doc" "9737" "Preflight: extra P2P listener refusal names the unsupported port 9737"
+run_snippet "$fx" 'ts_m_effective_p2p_ports lnd lnd.service'
+assert_equals "9735, 9736, 9737" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports excludes extra configured P2P port 9737"
+printf 'listen=0.0.0.0:9735\nlisten=9738\nlisten=127.0.0.1:9739\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: bare extra P2P port (listen=9738) is refused while loopback 9739 is ignored"
+assert_contains "$doc" "9738" "Preflight: bare extra P2P listener refusal names port 9738"
+assert_not_contains "$doc" "9739" "Preflight: loopback P2P listener 127.0.0.1:9739 is not flagged"
+
+# Additional P2P listener discovery vectors: bare IP, quoted/commented values, INI section scoping,
+# ephemeral :0 port, CLN include + wss:, unreadable CLN include, opaque shell ExecStart, live cmdline, LIT lnd.configfile
+printf '[Application Options]\nlisten=0.0.0.0\n[watchtower]\nlisten=0.0.0.0:9911\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_contains "$SN_OUT" "PREFLIGHT_OK" "Preflight: bare listen=0.0.0.0 defaults to 9735 and [watchtower] listen is not misclassified as P2P"
+
+printf '[Application Options]\nlisten=0.0.0.0\nlisten="0.0.0.0:9737" # extra peer\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: quoted and inline-commented extra P2P listener 9737 is refused"
+assert_contains "$doc" "9737" "Preflight: quoted/commented extra P2P refusal names 9737"
+
+printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=0.0.0.0:0\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: ephemeral clearnet P2P port (listen=0.0.0.0:0) is refused fail-closed"
+run_snippet "$fx" 'ts_m_effective_p2p_ports lnd lnd.service'
+assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: ephemeral P2P port triggers failclosed reply bypass suppression"
+
+# Named service port (0.0.0.0:http), out-of-range/malformed host:port (0.0.0.0:999999, 0.0.0.0:) fail closed
+for bad_listen in "0.0.0.0:http" "0.0.0.0:999999" "0.0.0.0:"; do
+    printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=%s\n' "$bad_listen" > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+    preflight "$fx"
+    assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: malformed/named P2P listener (${bad_listen}) is refused fail-closed"
+    run_snippet "$fx" 'ts_m_effective_p2p_ports lnd lnd.service'
+    assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: ${bad_listen} triggers failclosed mode"
+done
+printf '[Application Options]\nlisten=::\nlisten=::1\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_contains "$SN_OUT" "PREFLIGHT_OK" "Preflight: bare IPv6 listen=:: defaults to 9735 and ::1 loopback is ignored"
+
+# CLN include directive + wss: websocket listener + network=testnet sub-config + unreadable sub-config/include fail-closed
+fx_cln=$(new_fixture pf-cln-include)
+echo "loaded" > "$fx_cln/state/unit_lightningd.service_LoadState"
+echo "bitcoin" > "$fx_cln/state/unit_lightningd.service_User"
+mkdir -p "$fx_cln/fs/home/bitcoin/.lightning"
+printf 'bind-addr=0.0.0.0:9735\ninclude extra.conf\n' > "$fx_cln/fs/home/bitcoin/.lightning/config"
+printf 'bind-addr=wss:0.0.0.0:9737\n' > "$fx_cln/fs/home/bitcoin/.lightning/extra.conf"
+preflight "$fx_cln" "TS_OPT_IMPL=cln;"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: CLN extra wss: P2P listener inside included file is refused"
+assert_contains "$doc" "9737" "Preflight: CLN include refusal names port 9737"
+run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
+assert_equals "9735, 9736, 9737" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports follows CLN include and strips wss:"
+mkdir -p "$fx_cln/fs/home/bitcoin/.lightning/testnet"
+printf 'bind-addr=0.0.0.0:9735\nnetwork=testnet\n' > "$fx_cln/fs/home/bitcoin/.lightning/config"
+printf 'bind-addr=0.0.0.0:9745\n' > "$fx_cln/fs/home/bitcoin/.lightning/testnet/config"
+run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
+assert_equals "9735, 9736, 9745" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports follows CLN network=testnet sub-config"
+chmod 000 "$fx_cln/fs/home/bitcoin/.lightning/testnet/config"
+preflight "$fx_cln" "TS_OPT_IMPL=cln;"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: unreadable CLN network=testnet sub-config is refused fail-closed"
+run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
+assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: unreadable CLN network=testnet sub-config triggers failclosed mode"
+chmod 644 "$fx_cln/fs/home/bitcoin/.lightning/testnet/config"
+printf 'bind-addr=0.0.0.0:9735\ninclude extra.conf\n' > "$fx_cln/fs/home/bitcoin/.lightning/config"
+rm -f "$fx_cln/fs/home/bitcoin/.lightning/extra.conf"
+preflight "$fx_cln" "TS_OPT_IMPL=cln;"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: unreadable CLN include is refused fail-closed"
+run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
+assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: unreadable CLN include triggers failclosed mode"
+
+# RaspiBlitz-guarded CLN unit running an opaque shell wrapper or unsafe env_flags must fail closed
+fx_rbg=$(new_fixture pf-rb-opaque-guard)
+mkdir -p "$fx_rbg/fs/home/admin/config.scripts" "$fx_rbg/fs/etc/systemd/system" "$fx_rbg/fs/run/tunnelsats" "$fx_rbg/fs/mnt/hdd/app-data/.lightning"
+printf 'bind-addr=0.0.0.0:9735\n' > "$fx_rbg/fs/mnt/hdd/app-data/.lightning/config"
+echo "loaded" > "$fx_rbg/state/unit_lightningd.service_LoadState"
+echo "bitcoin" > "$fx_rbg/state/unit_lightningd.service_User"
+echo "no" > "$fx_rbg/state/unit_lightningd.service_NeedDaemonReload"
+echo "/etc/systemd/system/lightningd.service" > "$fx_rbg/state/unit_lightningd.service_FragmentPath"
+cat > "$fx_rbg/fs/etc/systemd/system/lightningd.service" <<'RBG_EOF'
+[Service]
+User=bitcoin
+Environment=TUNNELSATS_CLN_ARGS=
+EnvironmentFile=-/run/tunnelsats/hybrid-lightningd.env
+ExecStartPre=+/bin/sh -c 'if [ -x /home/admin/config.scripts/internet.tunnelsats.sh ]; then exec /home/admin/config.scripts/internet.tunnelsats.sh guard cl mainnet; fi; echo tunnelsats-guard: internet.tunnelsats.sh is missing, Lightning starts Tor-only >&2; mkdir -p /run/tunnelsats && echo TUNNELSATS_CLN_ARGS= > /run/tunnelsats/hybrid-lightningd.env'
+ExecStart=/bin/sh -c '/usr/local/bin/my-opaque-cln-wrapper.sh $$TUNNELSATS_CLN_ARGS'
+RBG_EOF
+printf '{ path=/bin/sh ; argv[]=/bin/sh -c /usr/local/bin/my-opaque-cln-wrapper.sh $$TUNNELSATS_CLN_ARGS ; ignore_errors=no ; start_time=[n/a] }\n' > "$fx_rbg/state/unit_lightningd.service_ExecStart"
+printf 'TUNNELSATS_CLN_ARGS=--bind-addr=0.0.0.0:9735\n' > "$fx_rbg/fs/run/tunnelsats/hybrid-lightningd.env"
+run_snippet "$fx_rbg" 'ts_m_effective_p2p_ports cln lightningd.service raspiblitz'
+assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: RaspiBlitz-guarded opaque shell wrapper triggers failclosed mode"
+# Also reject shell metacharacters in active RaspiBlitz guard env_flags
+cat > "$fx_rbg/fs/etc/systemd/system/lightningd.service" <<'RBG_EOF2'
+[Service]
+User=bitcoin
+Environment=TUNNELSATS_CLN_ARGS=
+EnvironmentFile=-/run/tunnelsats/hybrid-lightningd.env
+ExecStartPre=+/bin/sh -c 'if [ -x /home/admin/config.scripts/internet.tunnelsats.sh ]; then exec /home/admin/config.scripts/internet.tunnelsats.sh guard cl mainnet; fi; echo tunnelsats-guard: internet.tunnelsats.sh is missing, Lightning starts Tor-only >&2; mkdir -p /run/tunnelsats && echo TUNNELSATS_CLN_ARGS= > /run/tunnelsats/hybrid-lightningd.env'
+ExecStart=/bin/sh -c '/usr/local/bin/lightningd --conf=/mnt/hdd/app-data/.lightning/config $$TUNNELSATS_CLN_ARGS'
+RBG_EOF2
+printf '{ path=/bin/sh ; argv[]=/bin/sh -c /usr/local/bin/lightningd --conf=/mnt/hdd/app-data/.lightning/config $$TUNNELSATS_CLN_ARGS ; ignore_errors=no ; start_time=[n/a] }\n' > "$fx_rbg/state/unit_lightningd.service_ExecStart"
+printf 'TUNNELSATS_CLN_ARGS=--bind-addr=0.0.0.0:9735;id\n' > "$fx_rbg/fs/run/tunnelsats/hybrid-lightningd.env"
+run_snippet "$fx_rbg" 'ts_m_effective_p2p_ports cln lightningd.service raspiblitz'
+assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: shell metacharacters in RaspiBlitz guard env_flags trigger failclosed mode"
+printf 'TUNNELSATS_CLN_ARGS=--bind-addr=0.0.0.0:9735 --bind-addr=0.0.0.0:9746\n' > "$fx_rbg/fs/run/tunnelsats/hybrid-lightningd.env"
+run_snippet "$fx_rbg" 'ts_m_effective_p2p_ports cln lightningd.service raspiblitz'
+assert_equals "9735, 9736, 9746" "$SN_OUT" "Defense-in-depth: valid RaspiBlitz guard env_flags extracts extra P2P port 9746"
+
+# Opaque shell ExecStart + live /proc/<MainPID>/cmdline discovery
+fx_exec=$(preflight_fixture opaque-exec)
+printf '{ path=/bin/sh ; argv[]=/bin/sh -c '\''/usr/local/bin/lnd --listen=0.0.0.0:9735 --listen=0.0.0.0:9738'\'' ; ignore_errors=no ; start_time=[n/a] }\n' > "$fx_exec/state/unit_lnd.service_ExecStart"
+preflight "$fx_exec"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: opaque shell ExecStart is refused fail-closed"
+run_snippet "$fx_exec" 'ts_m_effective_p2p_ports lnd lnd.service'
+assert_equals "failclosed:9735, 9736, 9738" "$SN_OUT" "Defense-in-depth: opaque shell ExecStart defensively extracts 9738 AND marks failclosed"
+echo "4242" > "$fx_exec/state/unit_lnd.service_MainPID"
+mkdir -p "$fx_exec/fs/proc/4242"
+printf '/usr/local/bin/lnd\0--listen=0.0.0.0:9735\0--listen=0.0.0.0:9741\0' > "$fx_exec/fs/proc/4242/cmdline"
+run_snippet "$fx_exec" 'ts_m_effective_p2p_ports lnd lnd.service'
+assert_equals "failclosed:9735, 9736, 9738, 9741" "$SN_OUT" "Defense-in-depth: live /proc/<MainPID>/cmdline extracts runtime-expanded listener 9741"
+
+# LIT lit.conf referencing external lnd.configfile and quoted lnd.lnddir
+fx_lit=$(new_fixture pf-lit-lndconf)
+echo "loaded" > "$fx_lit/state/unit_litd.service_LoadState"
+echo "bitcoin" > "$fx_lit/state/unit_litd.service_User"
+mkdir -p "$fx_lit/fs/home/bitcoin/.lit" "$fx_lit/fs/etc/lnd"
+printf 'lnd.configfile=/etc/lnd/lnd.conf\n' > "$fx_lit/fs/home/bitcoin/.lit/lit.conf"
+printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=0.0.0.0:9742\n' > "$fx_lit/fs/etc/lnd/lnd.conf"
+preflight "$fx_lit" "TS_OPT_IMPL=lit;"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: LIT lnd.configfile extra P2P port 9742 is refused"
+run_snippet "$fx_lit" 'ts_m_effective_p2p_ports lit litd.service'
+assert_equals "9735, 9736, 9742" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports follows LIT lnd.configfile to find 9742"
+printf 'lnd.lnddir="/etc/lnd"\n' > "$fx_lit/fs/home/bitcoin/.lit/lit.conf"
+run_snippet "$fx_lit" 'ts_m_effective_p2p_ports lit litd.service'
+assert_equals "9735, 9736, 9742" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports strips quotes on LIT lnd.lnddir before appending /lnd.conf"
+
+# Legacy ts_legacy_p2p_ports inspects systemd ExecStart flags and custom --configfile paths
+fx_leg=$(preflight_fixture legacy-exec)
+mkdir -p "$fx_leg/fs/opt/custom-lnd"
+printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=0.0.0.0:9743\n' > "$fx_leg/fs/opt/custom-lnd/lnd.conf"
+printf '{ path=/usr/local/bin/lnd ; argv[]=/usr/local/bin/lnd --configfile=/opt/custom-lnd/lnd.conf --listen=0.0.0.0:9744 ; ignore_errors=no ; start_time=[n/a] }\n' > "$fx_leg/state/unit_lnd.service_ExecStart"
+run_snippet "$fx_leg" 'ts_legacy_p2p_ports'
+assert_equals "9735, 9736, 9743, 9744" "$SN_OUT" "Legacy discovery: ts_legacy_p2p_ports discovers custom --configfile (9743) and ExecStart --listen (9744)"
+
+# Slice check with failclosed ruleset (5 slice rules) passes when inventory unit is unverified
+fx_fc=$(preflight_fixture slice-fc)
+mkdir -p "$fx_fc/fs/home/bitcoin/.lnd"
+printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=0.0.0.0:0\n' > "$fx_fc/fs/home/bitcoin/.lnd/lnd.conf"
+run_snippet "$fx_fc" 'TS_M_INV_IMPL=lnd; TS_M_INV_UNIT=lnd.service; TS_M_INV_PROFILE=baremetal
+ts_m_killswitch_apply baremetal lnd lnd.service 1001 0 >/dev/null
+TS_V_ID=(); TS_V_CLASS=(); TS_V_RESULT=(); TS_V_DETAIL=(); TS_M_ATT_SLICE_ID=""
+ts_v_check_slice
+printf "%s:%s\n" "${TS_V_RESULT[0]}" "${TS_V_DETAIL[0]}"'
+assert_contains "$SN_OUT" "pass:tunnelsats.slice id " "Slice check (failclosed): passes with 5 slice rules when reply marking is suppressed"
+assert_contains "$SN_OUT" "named by all 5 slice rules" "Slice check (failclosed): reports all 5 slice rules"
 fx=$(preflight_fixture systemd)
 rm -rf "$fx/fs/run/systemd/system"
 preflight "$fx"
@@ -4271,15 +4467,99 @@ assert_contains "$colon_conf" "listen=0.0.0.0:9735" "17d: reconciled lnd.conf re
 assert_contains "$colon_conf" "listen=0.0.0.0:9736" "17d: reconciled lnd.conf preserves non-conflicting listen=0.0.0.0:9736"
 assert_not_contains "$colon_conf" "listen=:9735" "17d: reconciled lnd.conf removes conflicting listen=:9735"
 
-# Fail-closed when lnd.conf is missing or a symlink
+# Fail-closed when lnd.conf is missing or a symlink (hardened staging & symlink refusal)
 mv "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf" "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf.saved"
 run_snippet "$fx" 'ts_m_cmd_mynode_lnd_pre'
 assert_equals "1" "$SN_RC" "17d: managed-mynode-lnd-pre fails closed (exits 1) when lnd.conf is missing"
-ln -s /dev/null "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
+printf 'SENTINEL_UNTOUCHED\n' > "$fx/lnd_symlink_target.conf"
+ln -s "$fx/lnd_symlink_target.conf" "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
 run_snippet "$fx" 'ts_m_cmd_mynode_lnd_pre'
 assert_equals "1" "$SN_RC" "17d: managed-mynode-lnd-pre fails closed (exits 1) when lnd.conf is a symlink"
-rm -f "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
+assert_equals "SENTINEL_UNTOUCHED" "$(cat "$fx/lnd_symlink_target.conf")" \
+    "17d: managed-mynode-lnd-pre symlink refusal leaves symlink target untouched"
+rm -f "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf" "$fx/lnd_symlink_target.conf"
 mv "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf.saved" "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
+
+# Hardened staging: atomic write preserves mode, replaces inode, and leaves zero staging/temp residue
+mkdir -p "$fx/stage_tmp_check"
+printf '%s\n' "$mn_lnd_conf" > "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
+chmod 0640 "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
+before_inode=$(stat -c '%i' "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf")
+run_snippet "$fx" "export TMPDIR='$fx/stage_tmp_check'; ts_m_cmd_mynode_lnd_pre"
+assert_equals "0" "$SN_RC" "17d: hardened managed-mynode-lnd-pre reconciles via staged atomic write"
+after_inode=$(stat -c '%i' "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf")
+if [[ "$before_inode" != "$after_inode" ]]; then
+    pass "17d: hardened managed-mynode-lnd-pre replaces lnd.conf atomically (new inode)"
+else
+    fail "17d: hardened managed-mynode-lnd-pre should replace lnd.conf atomically (inode unchanged)"
+fi
+assert_equals "640" "$(stat -c '%a' "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf")" \
+    "17d: hardened managed-mynode-lnd-pre preserves 0640 permissions on atomic write"
+assert_equals "" "$(find "$fx/stage_tmp_check" "$fx/fs/mnt/hdd/mynode/lnd" -maxdepth 1 \( -name 'mynode-lnd-conf.*' -o -name '*.tunnelsats.tmp.*' \))" \
+    "17d: hardened managed-mynode-lnd-pre cleans up all staging and temp files"
+assert_contains "$(cat "$SCRIPT_UNDER_TEST")" 'install -d -m 0755 "$stage_dir"' \
+    "17d: ts_m_cmd_mynode_lnd_pre keeps /run/tunnelsats mode at 0755"
+
+# Isolated execution tests of production Python atomic writer (ts_m_mynode_atomic_write):
+# verifies fd 3 pass-through via runuser wrapper, mode preservation, symlink refusal, and error cleanup
+mkdir -p "$fx/py_writer_test/bin" "$fx/py_writer_test/target_dir"
+cat > "$fx/py_writer_test/bin/fake_runuser" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" > "$FAKE_RUNUSER_LOG"
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "--" ]]; then
+        shift
+        exec "$@"
+    fi
+    shift
+done
+exit 1
+EOF
+chmod 0755 "$fx/py_writer_test/bin/fake_runuser"
+printf 'staged-by-fd3=true\n' > "$fx/py_writer_test/staged.conf"
+printf 'old-content\n' > "$fx/py_writer_test/lnd.conf"
+chmod 0600 "$fx/py_writer_test/lnd.conf"
+pw_before_inode=$(stat -c '%i' "$fx/py_writer_test/lnd.conf")
+run_snippet "$fx" "FAKE_RUNUSER_LOG='$fx/py_writer_test/runuser.log' ts_m_mynode_atomic_write '$fx/py_writer_test/staged.conf' '$fx/py_writer_test/lnd.conf' 640 '$fx/py_writer_test/bin/fake_runuser' -u bitcoin -g bitcoin --"
+assert_equals "0" "$SN_RC" "17d: ts_m_mynode_atomic_write executes Python writer via runuser wrapper and fd 3"
+assert_equals "-u bitcoin -g bitcoin -- python3 - $fx/py_writer_test/lnd.conf 640" "$(cat "$fx/py_writer_test/runuser.log")" \
+    "17d: ts_m_mynode_atomic_write invokes wrapper with exact bitcoin:bitcoin python3 arguments"
+assert_equals "staged-by-fd3=true" "$(cat "$fx/py_writer_test/lnd.conf")" \
+    "17d: ts_m_mynode_atomic_write writes staged fd 3 payload to target"
+assert_equals "640" "$(stat -c '%a' "$fx/py_writer_test/lnd.conf")" \
+    "17d: ts_m_mynode_atomic_write enforces requested 0640 mode via os.chmod"
+pw_after_inode=$(stat -c '%i' "$fx/py_writer_test/lnd.conf")
+if [[ "$pw_before_inode" != "$pw_after_inode" ]]; then
+    pass "17d: ts_m_mynode_atomic_write atomically replaces target inode"
+else
+    fail "17d: ts_m_mynode_atomic_write did not atomically replace target inode"
+fi
+assert_equals "" "$(find "$fx/py_writer_test" -maxdepth 1 -name '*.tunnelsats.tmp.*')" \
+    "17d: ts_m_mynode_atomic_write leaves no temp files after success"
+
+# Python writer symlink target refusal
+printf 'SYMLINK_SENTINEL\n' > "$fx/py_writer_test/sentinel.conf"
+ln -s "$fx/py_writer_test/sentinel.conf" "$fx/py_writer_test/link.conf"
+run_snippet "$fx" "ts_m_mynode_atomic_write '$fx/py_writer_test/staged.conf' '$fx/py_writer_test/link.conf' 640"
+if [[ "$SN_RC" -ne 0 ]]; then
+    pass "17d: ts_m_mynode_atomic_write refuses symlink target (exit $SN_RC)"
+else
+    fail "17d: ts_m_mynode_atomic_write must refuse symlink target"
+fi
+assert_equals "SYMLINK_SENTINEL" "$(cat "$fx/py_writer_test/sentinel.conf")" \
+    "17d: ts_m_mynode_atomic_write symlink refusal leaves sentinel target untouched"
+assert_equals "" "$(find "$fx/py_writer_test" -maxdepth 1 -name '*.tunnelsats.tmp.*')" \
+    "17d: ts_m_mynode_atomic_write leaves no temp files after symlink refusal"
+
+# Python writer cleanup on os.replace failure (target is a directory)
+run_snippet "$fx" "ts_m_mynode_atomic_write '$fx/py_writer_test/staged.conf' '$fx/py_writer_test/target_dir' 640"
+if [[ "$SN_RC" -ne 0 ]]; then
+    pass "17d: ts_m_mynode_atomic_write fails cleanly when os.replace raises on directory target"
+else
+    fail "17d: ts_m_mynode_atomic_write should fail when target is a directory"
+fi
+assert_equals "" "$(find "$fx/py_writer_test" -maxdepth 1 -name '*.tunnelsats.tmp.*')" \
+    "17d: ts_m_mynode_atomic_write unlinks temp file on os.replace failure"
 
 # Fail-closed when managed.json is missing or a symlink
 mv "$fx/fs/etc/tunnelsats/managed.json" "$fx/fs/etc/tunnelsats/managed.json.saved"

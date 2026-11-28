@@ -401,5 +401,44 @@ verify_indented_secondary() {
 }
 run_test "Indented/case-variant secondary [interface] block stripped" "$indented_secondary_config" "true" verify_indented_secondary
 
+# Test 17: SaveConfig and ListenPort directives stripped (case- and whitespace-insensitive)
+saveconfig_listenport_config="[Interface]
+PrivateKey = aaaaaa=
+Address = 10.9.0.109/32
+SaveConfig = true
+  saveconfig = false
+	SAVECONFIG	= true
+ListenPort = 51820
+  listenport	= 51821
+LISTENPORT = 51822
+PreUp = echo blocked_preup
+PostUp = echo blocked_postup
+FwMark = 0x2000000
+Table = off
+
+[Peer]
+PublicKey = bbbbbb=
+Endpoint = us3.tunnelsats.com:48049
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25"
+
+verify_saveconfig_listenport() {
+    local f="$1"
+    grep -q "PrivateKey = aaaaaa=" "$f" && \
+    grep -q "Address = 10.9.0.109/32" "$f" && \
+    grep -q "Endpoint = us3.tunnelsats.com:48049" "$f" && \
+    grep -q "PersistentKeepalive = 25" "$f" && \
+    ! grep -qiE "^[[:space:]]*saveconfig[[:space:]]*=" "$f" && \
+    ! grep -qiE "^[[:space:]]*listenport[[:space:]]*=" "$f" && \
+    ! grep -q "51820" "$f" && \
+    ! grep -q "51821" "$f" && \
+    ! grep -q "51822" "$f" && \
+    ! grep -q "blocked_preup" "$f" && \
+    ! grep -q "blocked_postup" "$f" && \
+    ! grep -qiE "^[[:space:]]*fwmark[[:space:]]*=" "$f" && \
+    ! grep -qiE "^[[:space:]]*table[[:space:]]*=" "$f"
+}
+run_test "SaveConfig and ListenPort directives stripped alongside hooks" "$saveconfig_listenport_config" "true" verify_saveconfig_listenport
+
 echo "All $test_num tests passed successfully!"
 
