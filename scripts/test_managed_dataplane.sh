@@ -2760,7 +2760,19 @@ assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: ephemeral cl
 run_snippet "$fx" 'ts_m_effective_p2p_ports lnd lnd.service'
 assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: ephemeral P2P port triggers failclosed reply bypass suppression"
 
-# CLN include directive + wss: websocket listener + unreadable include fail-closed
+# Named service port (0.0.0.0:http), out-of-range/malformed host:port (0.0.0.0:999999, 0.0.0.0:) fail closed
+for bad_listen in "0.0.0.0:http" "0.0.0.0:999999" "0.0.0.0:"; do
+    printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=%s\n' "$bad_listen" > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+    preflight "$fx"
+    assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: malformed/named P2P listener (${bad_listen}) is refused fail-closed"
+    run_snippet "$fx" 'ts_m_effective_p2p_ports lnd lnd.service'
+    assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: ${bad_listen} triggers failclosed mode"
+done
+printf '[Application Options]\nlisten=::\nlisten=::1\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_contains "$SN_OUT" "PREFLIGHT_OK" "Preflight: bare IPv6 listen=:: defaults to 9735 and ::1 loopback is ignored"
+
+# CLN include directive + wss: websocket listener + network=testnet sub-config + unreadable sub-config/include fail-closed
 fx_cln=$(new_fixture pf-cln-include)
 echo "loaded" > "$fx_cln/state/unit_lightningd.service_LoadState"
 echo "bitcoin" > "$fx_cln/state/unit_lightningd.service_User"
@@ -2777,12 +2789,55 @@ printf 'bind-addr=0.0.0.0:9735\nnetwork=testnet\n' > "$fx_cln/fs/home/bitcoin/.l
 printf 'bind-addr=0.0.0.0:9745\n' > "$fx_cln/fs/home/bitcoin/.lightning/testnet/config"
 run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
 assert_equals "9735, 9736, 9745" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports follows CLN network=testnet sub-config"
+chmod 000 "$fx_cln/fs/home/bitcoin/.lightning/testnet/config"
+preflight "$fx_cln" "TS_OPT_IMPL=cln;"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: unreadable CLN network=testnet sub-config is refused fail-closed"
+run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
+assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: unreadable CLN network=testnet sub-config triggers failclosed mode"
+chmod 644 "$fx_cln/fs/home/bitcoin/.lightning/testnet/config"
 printf 'bind-addr=0.0.0.0:9735\ninclude extra.conf\n' > "$fx_cln/fs/home/bitcoin/.lightning/config"
 rm -f "$fx_cln/fs/home/bitcoin/.lightning/extra.conf"
 preflight "$fx_cln" "TS_OPT_IMPL=cln;"
 assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: unreadable CLN include is refused fail-closed"
 run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
 assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: unreadable CLN include triggers failclosed mode"
+
+# RaspiBlitz-guarded CLN unit running an opaque shell wrapper or unsafe env_flags must fail closed
+fx_rbg=$(new_fixture pf-rb-opaque-guard)
+mkdir -p "$fx_rbg/fs/home/admin/config.scripts" "$fx_rbg/fs/etc/systemd/system" "$fx_rbg/fs/run/tunnelsats" "$fx_rbg/fs/mnt/hdd/app-data/.lightning"
+printf 'bind-addr=0.0.0.0:9735\n' > "$fx_rbg/fs/mnt/hdd/app-data/.lightning/config"
+echo "loaded" > "$fx_rbg/state/unit_lightningd.service_LoadState"
+echo "bitcoin" > "$fx_rbg/state/unit_lightningd.service_User"
+echo "no" > "$fx_rbg/state/unit_lightningd.service_NeedDaemonReload"
+echo "/etc/systemd/system/lightningd.service" > "$fx_rbg/state/unit_lightningd.service_FragmentPath"
+cat > "$fx_rbg/fs/etc/systemd/system/lightningd.service" <<'RBG_EOF'
+[Service]
+User=bitcoin
+Environment=TUNNELSATS_CLN_ARGS=
+EnvironmentFile=-/run/tunnelsats/hybrid-lightningd.env
+ExecStartPre=+/bin/sh -c 'if [ -x /home/admin/config.scripts/internet.tunnelsats.sh ]; then exec /home/admin/config.scripts/internet.tunnelsats.sh guard cl mainnet; fi; echo tunnelsats-guard: internet.tunnelsats.sh is missing, Lightning starts Tor-only >&2; mkdir -p /run/tunnelsats && echo TUNNELSATS_CLN_ARGS= > /run/tunnelsats/hybrid-lightningd.env'
+ExecStart=/bin/sh -c '/usr/local/bin/my-opaque-cln-wrapper.sh $$TUNNELSATS_CLN_ARGS'
+RBG_EOF
+printf '{ path=/bin/sh ; argv[]=/bin/sh -c /usr/local/bin/my-opaque-cln-wrapper.sh $$TUNNELSATS_CLN_ARGS ; ignore_errors=no ; start_time=[n/a] }\n' > "$fx_rbg/state/unit_lightningd.service_ExecStart"
+printf 'TUNNELSATS_CLN_ARGS=--bind-addr=0.0.0.0:9735\n' > "$fx_rbg/fs/run/tunnelsats/hybrid-lightningd.env"
+run_snippet "$fx_rbg" 'ts_m_effective_p2p_ports cln lightningd.service raspiblitz'
+assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: RaspiBlitz-guarded opaque shell wrapper triggers failclosed mode"
+# Also reject shell metacharacters in active RaspiBlitz guard env_flags
+cat > "$fx_rbg/fs/etc/systemd/system/lightningd.service" <<'RBG_EOF2'
+[Service]
+User=bitcoin
+Environment=TUNNELSATS_CLN_ARGS=
+EnvironmentFile=-/run/tunnelsats/hybrid-lightningd.env
+ExecStartPre=+/bin/sh -c 'if [ -x /home/admin/config.scripts/internet.tunnelsats.sh ]; then exec /home/admin/config.scripts/internet.tunnelsats.sh guard cl mainnet; fi; echo tunnelsats-guard: internet.tunnelsats.sh is missing, Lightning starts Tor-only >&2; mkdir -p /run/tunnelsats && echo TUNNELSATS_CLN_ARGS= > /run/tunnelsats/hybrid-lightningd.env'
+ExecStart=/bin/sh -c '/usr/local/bin/lightningd --conf=/mnt/hdd/app-data/.lightning/config $$TUNNELSATS_CLN_ARGS'
+RBG_EOF2
+printf '{ path=/bin/sh ; argv[]=/bin/sh -c /usr/local/bin/lightningd --conf=/mnt/hdd/app-data/.lightning/config $$TUNNELSATS_CLN_ARGS ; ignore_errors=no ; start_time=[n/a] }\n' > "$fx_rbg/state/unit_lightningd.service_ExecStart"
+printf 'TUNNELSATS_CLN_ARGS=--bind-addr=0.0.0.0:9735;id\n' > "$fx_rbg/fs/run/tunnelsats/hybrid-lightningd.env"
+run_snippet "$fx_rbg" 'ts_m_effective_p2p_ports cln lightningd.service raspiblitz'
+assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: shell metacharacters in RaspiBlitz guard env_flags trigger failclosed mode"
+printf 'TUNNELSATS_CLN_ARGS=--bind-addr=0.0.0.0:9735 --bind-addr=0.0.0.0:9746\n' > "$fx_rbg/fs/run/tunnelsats/hybrid-lightningd.env"
+run_snippet "$fx_rbg" 'ts_m_effective_p2p_ports cln lightningd.service raspiblitz'
+assert_equals "9735, 9736, 9746" "$SN_OUT" "Defense-in-depth: valid RaspiBlitz guard env_flags extracts extra P2P port 9746"
 
 # Opaque shell ExecStart + live /proc/<MainPID>/cmdline discovery
 fx_exec=$(preflight_fixture opaque-exec)
@@ -2797,7 +2852,7 @@ printf '/usr/local/bin/lnd\0--listen=0.0.0.0:9735\0--listen=0.0.0.0:9741\0' > "$
 run_snippet "$fx_exec" 'ts_m_effective_p2p_ports lnd lnd.service'
 assert_equals "failclosed:9735, 9736, 9738, 9741" "$SN_OUT" "Defense-in-depth: live /proc/<MainPID>/cmdline extracts runtime-expanded listener 9741"
 
-# LIT lit.conf referencing external lnd.configfile
+# LIT lit.conf referencing external lnd.configfile and quoted lnd.lnddir
 fx_lit=$(new_fixture pf-lit-lndconf)
 echo "loaded" > "$fx_lit/state/unit_litd.service_LoadState"
 echo "bitcoin" > "$fx_lit/state/unit_litd.service_User"
@@ -2808,6 +2863,9 @@ preflight "$fx_lit" "TS_OPT_IMPL=lit;"
 assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: LIT lnd.configfile extra P2P port 9742 is refused"
 run_snippet "$fx_lit" 'ts_m_effective_p2p_ports lit litd.service'
 assert_equals "9735, 9736, 9742" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports follows LIT lnd.configfile to find 9742"
+printf 'lnd.lnddir="/etc/lnd"\n' > "$fx_lit/fs/home/bitcoin/.lit/lit.conf"
+run_snippet "$fx_lit" 'ts_m_effective_p2p_ports lit litd.service'
+assert_equals "9735, 9736, 9742" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports strips quotes on LIT lnd.lnddir before appending /lnd.conf"
 
 # Legacy ts_legacy_p2p_ports inspects systemd ExecStart flags and custom --configfile paths
 fx_leg=$(preflight_fixture legacy-exec)

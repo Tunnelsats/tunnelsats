@@ -234,6 +234,23 @@ else
 fi
 rm -rf "$tmp_dir"
 
+# Legacy fail-closed: unreadable CLN network=testnet sub-config disables wildcard 0x4000000 marking and RPC sport bypass
+tmp_dir=$(mktemp -d)
+mkdir -p "$tmp_dir/home/bitcoin/.lightning/testnet"
+printf 'bind-addr=0.0.0.0:9735\nnetwork=testnet\n' > "$tmp_dir/home/bitcoin/.lightning/config"
+printf 'bind-addr=0.0.0.0:9745\n' > "$tmp_dir/home/bitcoin/.lightning/testnet/config"
+chmod 000 "$tmp_dir/home/bitcoin/.lightning/testnet/config"
+run_configure_wireguard "0.0.0.0/0, ::/0" "0" "baremetal" "$tmp_dir"
+conf="$tmp_dir/tunnelsatsv2.conf"
+if ! grep -q 'ct mark set ct mark and 0x00ffffff or 0x4000000' "$conf" \
+    && ! grep -q 'tcp sport { 8080, 10009, 10080 } return' "$conf"; then
+    pass "[legacy] unreadable CLN network=testnet sub-config fails closed across inet %i in and ip %i mangle"
+else
+    fail "[legacy] unreadable CLN network=testnet sub-config did not fail closed"
+fi
+chmod 644 "$tmp_dir/home/bitcoin/.lightning/testnet/config"
+rm -rf "$tmp_dir"
+
 # Legacy P2P collision with default RPC ports (e.g., listen=0.0.0.0:8080) strips colliding port from ip %i mangle
 tmp_dir=$(mktemp -d)
 mkdir -p "$tmp_dir/home/bitcoin/.lnd"

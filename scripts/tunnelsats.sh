@@ -8433,7 +8433,7 @@ ts_m_node_config_files() {
             lnd) candidates=("${dir}/lnd.conf") ;;
             cln)
                 candidates=("${dir}/config" "${dir}/bitcoin/config")
-                if [[ -n "$net" ]] && [[ "$net" != "bitcoin" ]] && [[ "$net" != "mainnet" ]] && [[ "$net" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                if [[ -n "$net" ]] && [[ "$net" != "bitcoin" ]] && [[ "$net" != "mainnet" ]] && [[ "$net" != "." ]] && [[ "$net" != ".." ]] && [[ "$net" =~ ^[A-Za-z0-9._-]+$ ]]; then
                     candidates+=("${dir}/${net}/config")
                 fi
                 ;;
@@ -8810,8 +8810,12 @@ ts_parse_ln_listen_port() {
     elif [[ "$val" =~ ^([^:]+):([0-9]{1,5})$ ]]; then
         host="${BASH_REMATCH[1]}"
         port="${BASH_REMATCH[2]}"
-    elif [[ "$val" =~ ^[A-Za-z0-9._:*%-]+$ ]]; then
-        # Bare IPv4, bare IPv6 (e.g. :: or ::1), wildcard *, or hostname without :port defaults to 9735
+    elif [[ "$val" == *:*:* ]] && [[ "$val" =~ ^[0-9A-Fa-f:.]+(%[A-Za-z0-9_.-]+)?$ ]]; then
+        # Bare IPv6 address without :port (e.g. ::, ::1, 2001:db8::1) defaults to 9735
+        host="$val"
+        port="$TS_M_LN_PORT"
+    elif [[ "$val" =~ ^[A-Za-z0-9._*-]+$ ]]; then
+        # Bare IPv4, wildcard *, or hostname without :port defaults to 9735
         host="$val"
         port="$TS_M_LN_PORT"
     else
@@ -8904,9 +8908,11 @@ ts_m_scan_config_file_listen_ports() {
         val="${entry#*|}"
         if [[ "$impl" == "lit" ]]; then
             if { [[ "$key" == "lnd.configfile" ]] || [[ "$sec" == "lnd" && "$key" == "configfile" ]]; } && [[ -n "$val" ]]; then
+                val="${val#\'}"; val="${val%\'}"; val="${val#\"}"; val="${val%\"}"
                 TS_M_LP_EXTRA_LND_FILES+=("$val")
                 continue
             elif { [[ "$key" == "lnd.lnddir" ]] || [[ "$sec" == "lnd" && "$key" == "lnddir" ]]; } && [[ -n "$val" ]]; then
+                val="${val#\'}"; val="${val%\'}"; val="${val#\"}"; val="${val%\"}"
                 TS_M_LP_EXTRA_LND_FILES+=("${val%/}/lnd.conf")
                 continue
             fi
@@ -8983,7 +8989,7 @@ ts_m_collect_ln_listen_ports() {
                 lnd) extra_live_files+=("${dir}/lnd.conf") ;;
                 cln)
                     extra_live_files+=("${dir}/config" "${dir}/bitcoin/config")
-                    [[ -n "$net" ]] && [[ "$net" != "bitcoin" ]] && [[ "$net" != "mainnet" ]] && [[ "$net" =~ ^[A-Za-z0-9._-]+$ ]] && extra_live_files+=("${dir}/${net}/config")
+                    [[ -n "$net" ]] && [[ "$net" != "bitcoin" ]] && [[ "$net" != "mainnet" ]] && [[ "$net" != "." ]] && [[ "$net" != ".." ]] && [[ "$net" =~ ^[A-Za-z0-9._-]+$ ]] && extra_live_files+=("${dir}/${net}/config")
                     ;;
                 lit) extra_live_files+=("${dir}/lit.conf") ;;
             esac
@@ -9012,13 +9018,20 @@ ts_m_collect_ln_listen_ports() {
                 cln_val="${cln_entry#*|}"
                 cln_net=""
                 case "$cln_key" in
-                    network) cln_net="$cln_val" ;;
+                    network)
+                        cln_net="${cln_val#\'}"; cln_net="${cln_net%\'}"
+                        cln_net="${cln_net#\"}"; cln_net="${cln_net%\"}"
+                        ;;
                     testnet|signet|regtest)
                         case "${cln_val,,}" in ""|true|1) cln_net="$cln_key" ;; esac
                         ;;
                 esac
-                if [[ -n "$cln_net" ]] && [[ "$cln_net" =~ ^[A-Za-z0-9._-]+$ ]] && [[ -f "${TS_FS_ROOT}${cln_dir}/${cln_net}/config" ]]; then
-                    cln_net_files+=("${cln_dir}/${cln_net}/config")
+                if [[ -n "$cln_net" ]] && [[ "$cln_net" != "." ]] && [[ "$cln_net" != ".." ]] && [[ "$cln_net" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                    if [[ -f "${TS_FS_ROOT}${cln_dir}/${cln_net}/config" ]] && [[ -r "${TS_FS_ROOT}${cln_dir}/${cln_net}/config" ]]; then
+                        cln_net_files+=("${cln_dir}/${cln_net}/config")
+                    elif [[ -e "${TS_FS_ROOT}${cln_dir}/${cln_net}/config" ]]; then
+                        TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${cln_dir}/${cln_net}/config cannot be read"
+                    fi
                 fi
             done < <(ts_m_config_settings "${TS_FS_ROOT}${cln_f}")
         done
@@ -9065,14 +9078,16 @@ ts_m_collect_ln_listen_ports() {
             done < <(ts_m_extract_listen_ports_from_argv "$impl" "${TS_M_EXEC_ARGV[@]}")
         else
             # Handle verified RaspiBlitz guard units whose env file currently holds active TunnelSats flags
-            local rb_verified=0
+            local rb_verified=0 orig_exec_reason="$TS_M_EXEC_REASON"
+            local rb_safe_re='^[]A-Za-z0-9_./:=@,[:blank:]+[-]+$'
             if [[ "$profile" == "raspiblitz" ]] && ts_m_raspiblitz_guard_ctx "$unit" && \
-                ts_m_execstart_tokens "$unit" && ts_m_raspiblitz_guard_argv "$unit"; then
-                ts_m_raspiblitz_cln_argv || true
-                if [[ "${TS_M_EXEC_ARGV[*]}" != *'$'* ]]; then
-                    local rb_state
-                    rb_state=$(ts_m_raspiblitz_env_state "${TS_FS_ROOT}${TS_M_RB_ENVFILE}" "$TS_M_RB_VAR")
-                    if [[ "$rb_state" == "flags" || "$rb_state" == "empty" || "$rb_state" == "absent" ]]; then
+                ts_m_execstart_args "$unit" "$profile" "empty" 2>/dev/null; then
+                local rb_state
+                rb_state=$(ts_m_raspiblitz_env_state "${TS_FS_ROOT}${TS_M_RB_ENVFILE}" "$TS_M_RB_VAR")
+                if [[ "$rb_state" == "flags" ]]; then
+                    env_content=$(cat "${TS_FS_ROOT}${TS_M_RB_ENVFILE}" 2>/dev/null || true)
+                    env_flags="${env_content#"${TS_M_RB_VAR}="}"
+                    if [[ "$env_content" == "${TS_M_RB_VAR}="* ]] && [[ "$env_flags" =~ $rb_safe_re ]]; then
                         rb_verified=1
                         while IFS= read -r parsed; do
                             if [[ "$parsed" == UNPARSEABLE:* ]]; then
@@ -9082,23 +9097,20 @@ ts_m_collect_ln_listen_ports() {
                                 TS_M_LP_PORTS+=("$parsed")
                             fi
                         done < <(ts_m_extract_listen_ports_from_argv "$impl" "${TS_M_EXEC_ARGV[@]}")
-                        if [[ "$rb_state" == "flags" ]]; then
-                            env_content=$(cat "${TS_FS_ROOT}${TS_M_RB_ENVFILE}" 2>/dev/null || true)
-                            env_flags="${env_content#"${TS_M_RB_VAR}="}"
-                            local -a rb_flag_words=()
-                            read -r -a rb_flag_words <<< "$env_flags"
-                            while IFS= read -r parsed; do
-                                if [[ "$parsed" == UNPARSEABLE:* ]]; then
-                                    TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }unparseable or dynamic P2P listen flag (${parsed#UNPARSEABLE:}) in ${TS_M_RB_ENVFILE}"
-                                elif [[ -n "$parsed" ]] && [[ -z "${TS_M_LP_SEEN[$parsed]:-}" ]]; then
-                                    TS_M_LP_SEEN["$parsed"]=1
-                                    TS_M_LP_PORTS+=("$parsed")
-                                fi
-                            done < <(ts_m_extract_listen_ports_from_argv "$impl" "${rb_flag_words[@]}")
-                        fi
+                        local -a rb_flag_words=()
+                        read -r -a rb_flag_words <<< "$env_flags"
+                        while IFS= read -r parsed; do
+                            if [[ "$parsed" == UNPARSEABLE:* ]]; then
+                                TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }unparseable or dynamic P2P listen flag (${parsed#UNPARSEABLE:}) in ${TS_M_RB_ENVFILE}"
+                            elif [[ -n "$parsed" ]] && [[ -z "${TS_M_LP_SEEN[$parsed]:-}" ]]; then
+                                TS_M_LP_SEEN["$parsed"]=1
+                                TS_M_LP_PORTS+=("$parsed")
+                            fi
+                        done < <(ts_m_extract_listen_ports_from_argv "$impl" "${rb_flag_words[@]}")
                     fi
                 fi
             fi
+            [[ "$rb_verified" -eq 0 ]] && TS_M_EXEC_REASON="${orig_exec_reason:-$TS_M_EXEC_REASON}"
             if [[ "$rb_verified" -eq 0 ]]; then
                 # Still extract any visible listen flags defensively from raw ExecStart tokens
                 if ts_m_execstart_tokens "$unit"; then
@@ -9321,13 +9333,20 @@ ts_legacy_collect_p2p_ports() {
                 cln_val="${cln_entry#*|}"
                 cln_net=""
                 case "$cln_key" in
-                    network) cln_net="$cln_val" ;;
+                    network)
+                        cln_net="${cln_val#\'}"; cln_net="${cln_net%\'}"
+                        cln_net="${cln_net#\"}"; cln_net="${cln_net%\"}"
+                        ;;
                     testnet|signet|regtest)
                         case "${cln_val,,}" in ""|true|1) cln_net="$cln_key" ;; esac
                         ;;
                 esac
-                if [[ -n "$cln_net" ]] && [[ "$cln_net" =~ ^[A-Za-z0-9._-]+$ ]] && [[ -f "${TS_FS_ROOT}${cln_dir}/${cln_net}/config" ]]; then
-                    cln_net_files+=("${cln_dir}/${cln_net}/config")
+                if [[ -n "$cln_net" ]] && [[ "$cln_net" != "." ]] && [[ "$cln_net" != ".." ]] && [[ "$cln_net" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                    if [[ -f "${TS_FS_ROOT}${cln_dir}/${cln_net}/config" ]] && [[ -r "${TS_FS_ROOT}${cln_dir}/${cln_net}/config" ]]; then
+                        cln_net_files+=("${cln_dir}/${cln_net}/config")
+                    elif [[ -e "${TS_FS_ROOT}${cln_dir}/${cln_net}/config" ]]; then
+                        TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${cln_dir}/${cln_net}/config cannot be read"
+                    fi
                 fi
             done < <(ts_m_config_settings "${TS_FS_ROOT}${cln_f}")
         done
