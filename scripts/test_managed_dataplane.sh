@@ -2772,6 +2772,12 @@ assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: CLN extra ws
 assert_contains "$doc" "9737" "Preflight: CLN include refusal names port 9737"
 run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
 assert_equals "9735, 9736, 9737" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports follows CLN include and strips wss:"
+mkdir -p "$fx_cln/fs/home/bitcoin/.lightning/testnet"
+printf 'bind-addr=0.0.0.0:9735\nnetwork=testnet\n' > "$fx_cln/fs/home/bitcoin/.lightning/config"
+printf 'bind-addr=0.0.0.0:9745\n' > "$fx_cln/fs/home/bitcoin/.lightning/testnet/config"
+run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
+assert_equals "9735, 9736, 9745" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports follows CLN network=testnet sub-config"
+printf 'bind-addr=0.0.0.0:9735\ninclude extra.conf\n' > "$fx_cln/fs/home/bitcoin/.lightning/config"
 rm -f "$fx_cln/fs/home/bitcoin/.lightning/extra.conf"
 preflight "$fx_cln" "TS_OPT_IMPL=cln;"
 assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: unreadable CLN include is refused fail-closed"

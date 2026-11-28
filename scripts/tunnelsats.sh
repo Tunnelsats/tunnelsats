@@ -1637,7 +1637,7 @@ configure_wireguard() {
         fi
     done
     local legacy_mangle_rpc_rule=""
-    if [[ -n "$legacy_rpc_ports" ]]; then
+    if [[ "$legacy_reply_failclosed" -eq 0 ]] && [[ -n "$legacy_rpc_ports" ]]; then
         legacy_mangle_rpc_rule=" ; add rule ip %i mangle ct state established,related ct direction reply tcp sport { ${legacy_rpc_ports} } return"
     fi
     local legacy_in_reply_rule=""
@@ -1647,8 +1647,10 @@ configure_wireguard() {
     # Node uid for the guard's blackhole ip rule fallback (emergency block without nft)
     local failclosed_host_uid
     failclosed_host_uid=$(resolve_failclosed_host_uid)
+    local legacy_p2p_drop4=""
     if [[ "$failclosed_host_uid" =~ ^[1-9][0-9]{0,9}$ ]]; then
         killswitchNonDocker6=" ; add rule inet %i out6 meta skuid ${failclosed_host_uid} ip6 daddr != { ::1/128, fc00::/7, fe80::/10 } counter drop"
+        legacy_p2p_drop4=" ; add rule ip %i postroutingmangle meta skuid ${failclosed_host_uid} tcp sport { $legacy_p2p_ports } fib daddr type != local ip daddr != @lan4 meta oifname != %i counter drop"
     fi
     # Enable cgroup-aware killswitch for all non-Docker systemd platforms
     if [[ "$PLATFORM" == "raspiblitz" || "$PLATFORM" == "baremetal" || "$PLATFORM" == "mynode" ]]; then
@@ -1683,11 +1685,10 @@ PostUp = nft \"add set ip %i lan4 { type ipv4_addr; flags interval; auto-merge; 
 PostUp = nft add chain ip %i prerouting '{ type filter hook prerouting priority mangle -1; policy accept; }'; nft add rule ip %i prerouting ct mark and 0xff000000 == 0x1000000 meta mark set meta mark and 0x00ffffff or 0x1000000
 PostUp = nft \"add chain ip %i mangle { type route hook output priority mangle -1; policy accept; } ; add rule ip %i mangle ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return${legacy_mangle_rpc_rule} ; add rule ip %i mangle meta mark and 0xff000000 != 0x2000000 meta cgroup 1118498 meta mark set 0x1000000\"
 PostUp = nft \"add chain ip %i nat { type nat hook postrouting priority srcnat -1; policy accept; } ; insert rule ip %i nat fib daddr type != local ip daddr != @lan4 oifname != %i ct mark and 0xff000000 == 0x1000000 drop ; add rule ip %i nat oifname %i ct mark and 0xff000000 == 0x1000000 masquerade\"
-${killswitchNonDocker}PostUp = nft \"add chain ip %i postroutingmangle { type filter hook postrouting priority mangle -1; policy accept; } ; add rule ip %i postroutingmangle meta mark and 0xff000000 == 0x1000000 ct mark set meta mark and 0x00ffffff xor 0x1000000\"
+${killswitchNonDocker}PostUp = nft \"add chain ip %i postroutingmangle { type filter hook postrouting priority mangle -1; policy accept; }${legacy_p2p_drop4} ; add rule ip %i postroutingmangle meta mark and 0xff000000 == 0x1000000 ct mark set meta mark and 0x00ffffff xor 0x1000000\"
 PostUp = nft \"add chain ip %i input { type filter hook input priority filter -1; policy accept; } ; add rule ip %i input iifname %i ct state established,related counter accept ; add rule ip %i input iifname %i tcp dport != 9735 counter drop ; add rule ip %i input iifname %i udp dport != 9735 counter drop\"
 PostUp = nft add table inet %i
-PostUp = nft \"add set inet %i lan4 { type ipv4_addr; flags interval; auto-merge; elements = { $lan4_elements }; }\"
-PostUp = nft \"add chain inet %i in { type filter hook input priority filter - 1; policy accept; } ; add rule inet %i in iifname != lo iifname != %i ip saddr != @lan4 tcp dport { $legacy_p2p_ports } counter drop ; add rule inet %i in iifname != lo iifname != %i ip6 saddr != { ::1/128, fc00::/7, fe80::/10 } tcp dport { $legacy_p2p_ports } counter drop${legacy_in_reply_rule}\"
+PostUp = nft \"add chain inet %i in { type filter hook input priority filter - 1; policy accept; }${legacy_in_reply_rule}\"
 PostUp = nft \"add chain inet %i out6 { type filter hook output priority filter - 1; policy accept; } ; add rule inet %i out6 ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return ; add rule inet %i out6 meta cgroup 1118498 ip6 daddr != { ::1/128, fc00::/7, fe80::/10 } counter drop${killswitchNonDocker6}\"
 PostUp = $route_guard release 10.9.9.0/25 $failclosed_host_uid
 
@@ -8902,10 +8903,10 @@ ts_m_scan_config_file_listen_ports() {
         key="${entry%%|*}"
         val="${entry#*|}"
         if [[ "$impl" == "lit" ]]; then
-            if [[ "$key" == "lnd.configfile" ]] && [[ -n "$val" ]]; then
+            if { [[ "$key" == "lnd.configfile" ]] || [[ "$sec" == "lnd" && "$key" == "configfile" ]]; } && [[ -n "$val" ]]; then
                 TS_M_LP_EXTRA_LND_FILES+=("$val")
                 continue
-            elif [[ "$key" == "lnd.lnddir" ]] && [[ -n "$val" ]]; then
+            elif { [[ "$key" == "lnd.lnddir" ]] || [[ "$sec" == "lnd" && "$key" == "lnddir" ]]; } && [[ -n "$val" ]]; then
                 TS_M_LP_EXTRA_LND_FILES+=("${val%/}/lnd.conf")
                 continue
             fi
@@ -8952,7 +8953,8 @@ ts_m_collect_ln_listen_ports() {
     declare -gA TS_M_LP_SEEN=()
 
     ts_m_node_config_files "$impl" "$unit"
-    if [[ "$TS_M_NC_REASON" == *"cannot be read"* ]] || [[ "$TS_M_NC_REASON" == *"cannot be resolved"* ]]; then
+    if [[ "$TS_M_NC_REASON" == *"cannot be read"* ]] || [[ "$TS_M_NC_REASON" == *"cannot be resolved"* ]] || \
+        { [[ "$TS_M_NC_REASON" == *"location is unknown"* ]] && [[ -n "$(ts_m_unit_prop "$unit" User)" ]]; }; then
         TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${TS_M_NC_REASON}"
     fi
     scan_files=("${TS_M_NC_FILES[@]}")
@@ -8998,6 +9000,31 @@ ts_m_collect_ln_listen_ports() {
     fi
 
     if [[ "$impl" == "cln" ]] && [[ ${#scan_files[@]} -gt 0 ]]; then
+        # Also follow CLN network=<net> / testnet / signet / regtest directives in base config files
+        local cln_f cln_dir cln_entry cln_key cln_val cln_net
+        local -a cln_net_files=()
+        for cln_f in "${scan_files[@]}"; do
+            [[ -f "${TS_FS_ROOT}${cln_f}" ]] && [[ -r "${TS_FS_ROOT}${cln_f}" ]] || continue
+            cln_dir="${cln_f%/*}"
+            while IFS= read -r cln_entry; do
+                cln_entry="${cln_entry#*|}"
+                cln_key="${cln_entry%%|*}"
+                cln_val="${cln_entry#*|}"
+                cln_net=""
+                case "$cln_key" in
+                    network) cln_net="$cln_val" ;;
+                    testnet|signet|regtest)
+                        case "${cln_val,,}" in ""|true|1) cln_net="$cln_key" ;; esac
+                        ;;
+                esac
+                if [[ -n "$cln_net" ]] && [[ "$cln_net" =~ ^[A-Za-z0-9._-]+$ ]] && [[ -f "${TS_FS_ROOT}${cln_dir}/${cln_net}/config" ]]; then
+                    cln_net_files+=("${cln_dir}/${cln_net}/config")
+                fi
+            done < <(ts_m_config_settings "${TS_FS_ROOT}${cln_f}")
+        done
+        if [[ ${#cln_net_files[@]} -gt 0 ]]; then
+            scan_files+=("${cln_net_files[@]}")
+        fi
         ts_m_cln_expand_includes "${scan_files[@]}"
         scan_files=("${TS_M_CLN_EXPANDED_FILES[@]}")
         if [[ -n "$TS_M_CLN_INCLUDE_ERR" ]]; then
@@ -9187,6 +9214,9 @@ ts_legacy_collect_p2p_ports() {
         legacy_profile="raspiblitz"
     fi
 
+    # Scope legacy discovery to the selected Lightning implementation when LN_IMPL is set
+    local scope_impl="${LN_IMPL:-}"
+
     # Inspect installed Lightning systemd units (real host, or stubbed SYSTEMCTL_BIN in tests)
     if [[ -z "$TS_FS_ROOT" ]] || [[ "$SYSTEMCTL_BIN" != "systemctl" ]]; then
         local -a unit_specs=(
@@ -9198,6 +9228,9 @@ ts_legacy_collect_p2p_ports() {
         for spec in "${unit_specs[@]}"; do
             impl="${spec%%:*}"
             u="${spec#*:}"
+            if [[ -n "$scope_impl" ]] && [[ "$impl" != "$scope_impl" ]]; then
+                continue
+            fi
             if [[ "$(ts_m_unit_prop "$u" LoadState)" == "loaded" ]]; then
                 ts_m_collect_ln_listen_ports "$impl" "$u" "$legacy_profile"
                 for p in "${TS_M_LP_PORTS[@]}"; do
@@ -9213,32 +9246,42 @@ ts_legacy_collect_p2p_ports() {
         done
     fi
 
-    if [[ -n "${node_user:-}" ]]; then
-        lnd_candidates+=("/home/${node_user}/.lnd/lnd.conf")
-        cln_candidates+=("/home/${node_user}/.lightning/config" "/home/${node_user}/.lightning/bitcoin/config")
-        lit_candidates+=("/home/${node_user}/.lit/lit.conf")
+    if [[ -z "$scope_impl" || "$scope_impl" == "lnd" ]]; then
+        if [[ -n "${node_user:-}" ]]; then
+            lnd_candidates+=("/home/${node_user}/.lnd/lnd.conf")
+        fi
+        lnd_candidates+=(
+            "/home/bitcoin/.lnd/lnd.conf"
+            "/home/lnd/.lnd/lnd.conf"
+            "/data/lnd/lnd.conf"
+            "/mnt/hdd/lnd/lnd.conf"
+            "/mnt/hdd/app-data/lnd/lnd.conf"
+            "/mnt/hdd/mynode/lnd/lnd.conf"
+            "/mnt/hdd/mynode/settings/lnd_custom.conf"
+            "/mnt/hdd/mynode/settings/lnd_extra_config.conf"
+        )
     fi
-    lnd_candidates+=(
-        "/home/bitcoin/.lnd/lnd.conf"
-        "/home/lnd/.lnd/lnd.conf"
-        "/data/lnd/lnd.conf"
-        "/mnt/hdd/lnd/lnd.conf"
-        "/mnt/hdd/app-data/lnd/lnd.conf"
-        "/mnt/hdd/mynode/lnd/lnd.conf"
-        "/mnt/hdd/mynode/settings/lnd_custom.conf"
-        "/mnt/hdd/mynode/settings/lnd_extra_config.conf"
-    )
-    cln_candidates+=(
-        "/home/bitcoin/.lightning/config"
-        "/home/bitcoin/.lightning/bitcoin/config"
-        "/mnt/hdd/app-data/.lightning/config"
-        "/mnt/hdd/app-data/.lightning/bitcoin/config"
-    )
-    lit_candidates+=(
-        "/home/bitcoin/.lit/lit.conf"
-        "/mnt/hdd/app-data/.lit/lit.conf"
-        "/mnt/hdd/mynode/lit/lit.conf"
-    )
+    if [[ -z "$scope_impl" || "$scope_impl" == "cln" ]]; then
+        if [[ -n "${node_user:-}" ]]; then
+            cln_candidates+=("/home/${node_user}/.lightning/config" "/home/${node_user}/.lightning/bitcoin/config")
+        fi
+        cln_candidates+=(
+            "/home/bitcoin/.lightning/config"
+            "/home/bitcoin/.lightning/bitcoin/config"
+            "/mnt/hdd/app-data/.lightning/config"
+            "/mnt/hdd/app-data/.lightning/bitcoin/config"
+        )
+    fi
+    if [[ -z "$scope_impl" || "$scope_impl" == "lit" ]]; then
+        if [[ -n "${node_user:-}" ]]; then
+            lit_candidates+=("/home/${node_user}/.lit/lit.conf")
+        fi
+        lit_candidates+=(
+            "/home/bitcoin/.lit/lit.conf"
+            "/mnt/hdd/app-data/.lit/lit.conf"
+            "/mnt/hdd/mynode/lit/lit.conf"
+        )
+    fi
 
     TS_M_LP_PORTS=()
     TS_M_LP_UNVERIFIED=""
@@ -9268,6 +9311,29 @@ ts_legacy_collect_p2p_ports() {
         fi
     done
     if [[ ${#cln_existing[@]} -gt 0 ]]; then
+        local cln_f cln_dir cln_entry cln_key cln_val cln_net
+        local -a cln_net_files=()
+        for cln_f in "${cln_existing[@]}"; do
+            cln_dir="${cln_f%/*}"
+            while IFS= read -r cln_entry; do
+                cln_entry="${cln_entry#*|}"
+                cln_key="${cln_entry%%|*}"
+                cln_val="${cln_entry#*|}"
+                cln_net=""
+                case "$cln_key" in
+                    network) cln_net="$cln_val" ;;
+                    testnet|signet|regtest)
+                        case "${cln_val,,}" in ""|true|1) cln_net="$cln_key" ;; esac
+                        ;;
+                esac
+                if [[ -n "$cln_net" ]] && [[ "$cln_net" =~ ^[A-Za-z0-9._-]+$ ]] && [[ -f "${TS_FS_ROOT}${cln_dir}/${cln_net}/config" ]]; then
+                    cln_net_files+=("${cln_dir}/${cln_net}/config")
+                fi
+            done < <(ts_m_config_settings "${TS_FS_ROOT}${cln_f}")
+        done
+        if [[ ${#cln_net_files[@]} -gt 0 ]]; then
+            cln_existing+=("${cln_net_files[@]}")
+        fi
         ts_m_cln_expand_includes "${cln_existing[@]}"
         if [[ -n "$TS_M_CLN_INCLUDE_ERR" ]]; then
             TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${TS_M_CLN_INCLUDE_ERR}"

@@ -150,11 +150,12 @@ for platform in baremetal raspiblitz mynode; do
     else
         fail "[$platform] configure_wireguard is missing reply-only rules or 10080 in ip %i mangle"
     fi
-    if grep -q 'add set inet %i lan4 { type ipv4_addr; flags interval; auto-merge; elements = {' "$conf" \
-        && grep -q 'add chain inet %i in { type filter hook input priority filter - 1; policy accept; } ; add rule inet %i in iifname != lo iifname != %i ip saddr != @lan4 tcp dport { 9735, 9736 } counter drop ; add rule inet %i in iifname != lo iifname != %i ip6 saddr != { ::1/128, fc00::/7, fe80::/10 } tcp dport { 9735, 9736 } counter drop ; add rule inet %i in iifname != lo iifname != %i ct state new tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x4000000' "$conf"; then
-        pass "[$platform] configure_wireguard emits inet @lan4, direct non-LAN P2P drop rules, and non-P2P reply marker"
+    if grep -q 'add chain ip %i postroutingmangle { type filter hook postrouting priority mangle -1; policy accept; } ; add rule ip %i postroutingmangle meta skuid 1001 tcp sport { 9735, 9736 } fib daddr type != local ip daddr != @lan4 meta oifname != %i counter drop ; add rule ip %i postroutingmangle meta mark and 0xff000000 == 0x1000000 ct mark set meta mark and 0x00ffffff xor 0x1000000' "$conf" \
+        && grep -q 'add chain inet %i in { type filter hook input priority filter - 1; policy accept; } ; add rule inet %i in iifname != lo iifname != %i ct state new tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x4000000' "$conf" \
+        && ! grep -q 'add rule inet %i in.*drop' "$conf"; then
+        pass "[$platform] configure_wireguard scopes direct IPv4 P2P drops to node uid in postroutingmangle and leaves inet %i in drop-free"
     else
-        fail "[$platform] configure_wireguard is missing inet @lan4, direct non-LAN P2P drop rules, or non-P2P reply marker"
+        fail "[$platform] configure_wireguard is missing uid-scoped P2P drop in postroutingmangle or emitted host-wide drop in inet %i in"
     fi
     if grep -q "nft add table inet %i" "$conf" \
         && grep -q 'add chain inet %i out6 { type filter hook output priority filter - 1; policy accept; } ; add rule inet %i out6 ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return ; add rule inet %i out6 meta cgroup 1118498 ip6 daddr !=' "$conf" \
@@ -179,27 +180,57 @@ printf 'include extra.conf\n' > "$tmp_dir/home/bitcoin/.lightning/config"
 printf 'bind-addr=wss:0.0.0.0:9738\n' > "$tmp_dir/home/bitcoin/.lightning/extra.conf"
 run_configure_wireguard "0.0.0.0/0, ::/0" "0" "baremetal" "$tmp_dir"
 conf="$tmp_dir/tunnelsatsv2.conf"
-if grep -q 'tcp dport { 9735, 9736, 9737, 9738 } counter drop' "$conf" \
+if grep -q 'meta skuid 1001 tcp sport { 9735, 9736, 9737, 9738 } fib daddr type != local ip daddr != @lan4 meta oifname != %i counter drop' "$conf" \
     && grep -q 'add rule inet %i in iifname != lo iifname != %i ct state new tcp dport != { 9735, 9736, 9737, 9738 } ct mark set ct mark and 0x00ffffff or 0x4000000' "$conf" \
+    && ! grep -q 'add rule inet %i in.*drop' "$conf" \
     && ! grep -q '9739' "$conf" \
     && ! grep -q '9911' "$conf"; then
-    pass "[legacy] configure_wireguard excludes and drops extra LND (9737) and CLN include wss: (9738) P2P ports while ignoring loopback (9739) and [watchtower] (9911)"
+    pass "[legacy] configure_wireguard excludes and uid-scopes drops for extra LND (9737) and CLN include wss: (9738) P2P ports while ignoring loopback (9739) and [watchtower] (9911)"
 else
     fail "[legacy] configure_wireguard did not exclude/drop 9737 and 9738 properly"
 fi
+# When LN_IMPL=lnd, unrelated CLN config port 9738 is not imported into LND rules
+SCRIPT_UNDER_TEST="$SCRIPT_UNDER_TEST" TMP_DIR="$tmp_dir" bash -c '
+    set -e
+    source "$SCRIPT_UNDER_TEST"
+    PLATFORM="baremetal"
+    LN_IMPL="lnd"
+    WG_INTERFACE="tunnelsatsv2"
+    WG_DIR="$TMP_DIR"
+    TS_FS_ROOT="$TMP_DIR"
+    CONFIG_FILE="$TMP_DIR/input.conf"
+    node_user="bitcoin"
+    resolve_wg_target_path() { echo "$TMP_DIR/tunnelsatsv2.conf"; }
+    id() { echo 1001; }
+    sysctl() { echo 0; }
+    ip() {
+        if [[ "$1" == "route" ]]; then
+            echo "198.18.1.0/30 dev eth1 proto kernel scope link src 198.18.1.1"
+        fi
+    }
+    configure_wireguard >/dev/null
+'
+if grep -q 'tcp dport != { 9735, 9736, 9737 }' "$conf" \
+    && grep -q 'meta skuid 1001 tcp sport { 9735, 9736, 9737 }' "$conf" \
+    && ! grep -q '9738' "$conf"; then
+    pass "[legacy] LN_IMPL=lnd scopes legacy P2P discovery to LND without importing unrelated CLN ports"
+else
+    fail "[legacy] LN_IMPL=lnd failed to scope legacy P2P discovery to LND"
+fi
 rm -rf "$tmp_dir"
 
-# Legacy fail-closed: unreadable CLN include or ephemeral :0 disables wildcard 0x4000000 reply marking
+# Legacy fail-closed: unreadable CLN include disables BOTH wildcard 0x4000000 reply marking AND default RPC sport bypass
 tmp_dir=$(mktemp -d)
 mkdir -p "$tmp_dir/home/bitcoin/.lightning"
 printf 'bind-addr=0.0.0.0:9735\ninclude missing-extra.conf\n' > "$tmp_dir/home/bitcoin/.lightning/config"
 run_configure_wireguard "0.0.0.0/0, ::/0" "0" "baremetal" "$tmp_dir"
 conf="$tmp_dir/tunnelsatsv2.conf"
-if grep -q 'tcp dport { 9735, 9736 } counter drop' "$conf" \
-    && ! grep -q 'ct mark set ct mark and 0x00ffffff or 0x4000000' "$conf"; then
-    pass "[legacy] unreadable CLN include disables wildcard 0x4000000 reply marking fail-closed while keeping P2P drop rules"
+if grep -q 'meta skuid 1001 tcp sport { 9735, 9736 } fib daddr type != local ip daddr != @lan4 meta oifname != %i counter drop' "$conf" \
+    && ! grep -q 'ct mark set ct mark and 0x00ffffff or 0x4000000' "$conf" \
+    && ! grep -q 'tcp sport { 8080, 10009, 10080 } return' "$conf"; then
+    pass "[legacy] unreadable CLN include disables both wildcard 0x4000000 marking and RPC sport bypass fail-closed while keeping uid-scoped P2P drop"
 else
-    fail "[legacy] unreadable CLN include did not fail closed in inet %i in"
+    fail "[legacy] unreadable CLN include did not fail closed across both inet %i in and ip %i mangle"
 fi
 rm -rf "$tmp_dir"
 
@@ -210,10 +241,11 @@ printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=0.0.0.0:8080\n' > "$t
 run_configure_wireguard "0.0.0.0/0, ::/0" "0" "baremetal" "$tmp_dir"
 conf="$tmp_dir/tunnelsatsv2.conf"
 if grep -q 'tcp sport { 10009, 10080 } return' "$conf" \
-    && grep -q 'tcp dport != { 9735, 9736, 8080 }' "$conf"; then
-    pass "[legacy] P2P listener colliding with port 8080 is stripped from ip %i mangle RPC bypass and excluded/dropped in inet %i in"
+    && grep -q 'tcp dport != { 9735, 9736, 8080 }' "$conf" \
+    && grep -q 'meta skuid 1001 tcp sport { 9735, 9736, 8080 }' "$conf"; then
+    pass "[legacy] P2P listener colliding with port 8080 is stripped from ip %i mangle RPC bypass and excluded/uid-dropped"
 else
-    fail "[legacy] P2P collision with 8080 was not stripped from ip %i mangle or excluded in inet %i in"
+    fail "[legacy] P2P collision with 8080 was not stripped from ip %i mangle or excluded/uid-dropped"
 fi
 rm -rf "$tmp_dir"
 
