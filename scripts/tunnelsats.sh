@@ -10,7 +10,7 @@ set -e  # Exit on error
 # GLOBAL VARIABLES
 # ---------------------------------------------------------------------------
 
-VERSION="3.5.0"
+VERSION="3.5.1"
 # Version of the machine-readable CLI contract (--json documents, exit codes, error codes).
 # Bumped only for incompatible changes; platforms such as RaspiBlitz pin it.
 TS_CONTRACT=1
@@ -1442,7 +1442,7 @@ sanitize_wireguard_config() {
     # Extract base config:
     # 1. Stop processing at any TunnelSats marker (#Tunnelsats-Setup)
     # 2. Drop any secondary [Interface] blocks that appear after [Peer]
-    # 3. Strip any PreUp, PostUp, PreDown, PostDown, FwMark, or Table directives (tolerant of indentation and casing)
+    # 3. Strip any PreUp, PostUp, PreDown, PostDown, FwMark, Table, SaveConfig, or ListenPort directives (tolerant of indentation and casing)
     local clean_content
     clean_content=$(awk '
         BEGIN { in_peer=0; found_marker=0; in_secondary=0 }
@@ -1458,7 +1458,7 @@ sanitize_wireguard_config() {
         in_peer && (trimmed ~ /^\[interface\]/) { in_secondary=1; next }
         in_secondary && (trimmed ~ /^\[/) { in_secondary=0 }
         in_secondary { next }
-        trimmed ~ /^(preup|postup|predown|postdown|fwmark|table)[[:space:]]*=/ { next }
+        trimmed ~ /^(preup|postup|predown|postdown|fwmark|table|saveconfig|listenport)[[:space:]]*=/ { next }
         { print raw }
     ' "$input_file")
 
@@ -1564,10 +1564,49 @@ configure_wireguard() {
         fi
     fi
     
-    # Fetch all local networks and exclude them from kill switch
-    local localNetworks=$(ip route | grep -v default | awk '{print $1}' | grep -v "$WG_INTERFACE" | grep -v "10.9.0" | tr '\n' ',' | sed 's/,$//')
-    if [ -z "$localNetworks" ]; then
-        localNetworks="10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16"
+    # Build overlap-safe IPv4 LAN set elements: canonical local/Tailscale ranges plus validated
+    # IPv4/CIDR routes from table main (excluding default, /0, the tunnel interface, and 10.9.0.*)
+    local lan4_elements="10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16"
+    local extra_routes=""
+    extra_routes=$(ip route 2>/dev/null | awk -v wg="$WG_INTERFACE" '
+        BEGIN {
+            seen["10.0.0.0/8"] = 1
+            seen["100.64.0.0/10"] = 1
+            seen["127.0.0.0/8"] = 1
+            seen["169.254.0.0/16"] = 1
+            seen["172.16.0.0/12"] = 1
+            seen["192.168.0.0/16"] = 1
+        }
+        $1 == "default" { next }
+        {
+            for (i = 1; i <= NF; i++) {
+                if (wg != "" && $i == wg) next
+            }
+            cidr = $1
+            if (cidr ~ /^10\.9\.0(\.|\/|$)/) next
+            if (cidr !~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/) next
+            n = split(cidr, parts, "/")
+            ip = parts[1]
+            if (ip == "0.0.0.0") next
+            if (n == 2) {
+                if (length(parts[2]) > 2 || parts[2] !~ /^[1-9][0-9]*$/) next
+                pfx = parts[2] + 0
+                if (pfx < 1 || pfx > 32) next
+            }
+            split(ip, o, ".")
+            ok = 1
+            for (i = 1; i <= 4; i++) {
+                if (length(o[i]) > 3 || o[i] !~ /^(0|[1-9][0-9]*)$/ || (o[i] + 0) > 255) { ok = 0; break }
+            }
+            if (!ok) next
+            if (!seen[cidr]++) {
+                out = (out == "" ? cidr : out ", " cidr)
+            }
+        }
+        END { print out }
+    ' || true)
+    if [[ -n "$extra_routes" ]]; then
+        lan4_elements="${lan4_elements}, ${extra_routes}"
     fi
     
     # Ownership-scoped table 51820 guard executed by the PostUp/PostDown hooks below
@@ -1593,7 +1632,7 @@ configure_wireguard() {
     if [[ "$PLATFORM" == "raspiblitz" || "$PLATFORM" == "baremetal" || "$PLATFORM" == "mynode" ]]; then
         # Cgroup-aware killswitch: Only drop if user is node_user AND packet is in the tunnelsats cgroup (1118498)
         # This allows other services (like bitcoind) sharing the same user to reach clearnet/tor normally
-        killswitchNonDocker="PostUp = nft \"insert rule ip %i nat skuid ${node_user} meta cgroup 1118498 fib daddr type != local ip daddr != { $localNetworks } meta oifname != %i counter drop\"\n"
+        killswitchNonDocker="PostUp = nft \"insert rule ip %i nat skuid ${node_user} meta cgroup 1118498 fib daddr type != local ip daddr != @lan4 meta oifname != %i counter drop\"\n"
     fi
     
     local inputNonDocker="
@@ -1618,13 +1657,15 @@ PostUp = ip route add  10.9.0.0/24 dev %i  proto kernel scope link; ping -c1 10.
 PostUp = sysctl -w net.ipv4.conf.all.rp_filter=0
 
 PostUp = nft add table ip %i
-PostUp = nft add chain ip %i prerouting '{ type filter hook prerouting priority mangle -1; policy accept; }'; nft add rule ip %i prerouting meta mark set ct mark
-PostUp = nft add chain ip %i mangle '{ type route hook output priority mangle -1; policy accept; }'; nft add rule ip %i mangle tcp sport != { 8080, 10009 } meta mark and 0xff000000 != 0x2000000 meta cgroup 1118498 meta mark set 0x1000000
-PostUp = nft \"add chain ip %i nat { type nat hook postrouting priority srcnat -1; policy accept; } ; insert rule ip %i nat fib daddr type != local ip daddr != { $localNetworks } oifname != %i ct mark and 0xff000000 == 0x1000000 drop ; add rule ip %i nat oifname %i ct mark and 0xff000000 == 0x1000000 masquerade\"
+PostUp = nft \"add set ip %i lan4 { type ipv4_addr; flags interval; auto-merge; elements = { $lan4_elements }; }\"
+PostUp = nft add chain ip %i prerouting '{ type filter hook prerouting priority mangle -1; policy accept; }'; nft add rule ip %i prerouting ct mark and 0xff000000 == 0x1000000 meta mark set meta mark and 0x00ffffff or 0x1000000
+PostUp = nft \"add chain ip %i mangle { type route hook output priority mangle -1; policy accept; } ; add rule ip %i mangle ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return ; add rule ip %i mangle ct state established,related ct direction reply tcp sport { 8080, 10009, 10080 } return ; add rule ip %i mangle meta mark and 0xff000000 != 0x2000000 meta cgroup 1118498 meta mark set 0x1000000\"
+PostUp = nft \"add chain ip %i nat { type nat hook postrouting priority srcnat -1; policy accept; } ; insert rule ip %i nat fib daddr type != local ip daddr != @lan4 oifname != %i ct mark and 0xff000000 == 0x1000000 drop ; add rule ip %i nat oifname %i ct mark and 0xff000000 == 0x1000000 masquerade\"
 ${killswitchNonDocker}PostUp = nft \"add chain ip %i postroutingmangle { type filter hook postrouting priority mangle -1; policy accept; } ; add rule ip %i postroutingmangle meta mark and 0xff000000 == 0x1000000 ct mark set meta mark and 0x00ffffff xor 0x1000000\"
 PostUp = nft \"add chain ip %i input { type filter hook input priority filter -1; policy accept; } ; add rule ip %i input iifname %i ct state established,related counter accept ; add rule ip %i input iifname %i tcp dport != 9735 counter drop ; add rule ip %i input iifname %i udp dport != 9735 counter drop\"
 PostUp = nft add table inet %i
-PostUp = nft \"add chain inet %i out6 { type filter hook output priority filter - 1; policy accept; } ; add rule inet %i out6 meta cgroup 1118498 ip6 daddr != { ::1/128, fc00::/7, fe80::/10 } counter drop${killswitchNonDocker6}\"
+PostUp = nft \"add chain inet %i in { type filter hook input priority filter - 1; policy accept; } ; add rule inet %i in iifname != lo iifname != %i ct state new tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x4000000\"
+PostUp = nft \"add chain inet %i out6 { type filter hook output priority filter - 1; policy accept; } ; add rule inet %i out6 ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return ; add rule inet %i out6 meta cgroup 1118498 ip6 daddr != { ::1/128, fc00::/7, fe80::/10 } counter drop${killswitchNonDocker6}\"
 PostUp = $route_guard release 10.9.9.0/25 $failclosed_host_uid
 
 
@@ -5448,11 +5489,13 @@ TS_M_MARK="0x01000000"
 TS_M_MASK="0xff000000"
 TS_M_KEEP="0x00ffffff"
 TS_M_WG_FWMARK="0x02000000"
+TS_M_REPLY_MARK="0x04000000"
 TS_M_RT_TABLE="51820"
 TS_M_PRIO_MAIN="21820"
 TS_M_PRIO_MARK="21821"
 TS_M_PRIO_UID="21822"
 TS_M_LN_PORT="9735"
+TS_M_LN_P2P_PORTS="9735, 9736"
 TS_M_BLACKHOLE_METRIC="4294967295"
 TS_M_LAN4="10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16"
 TS_M_LAN6="::1/128, fc00::/7, fe80::/10"
@@ -5721,22 +5764,33 @@ ts_m_inventory_present() {
 #         tunnel accepts the replies of tunneled connections (strict rp_filter)
 #   out   new connections of the slice to non-local, non-LAN IPv4 addresses get the conntrack mark;
 #         their packets and every packet of a marked connection get the packet mark, and the mark
-#         change reroutes them into table 51820. The tunnel's own UDP (FwMark) is left alone.
-#   out6  the slice uses IPv6 only for loopback, link-local and ULA (the tunnel carries IPv4)
+#         change reroutes them into table 51820. The tunnel's own UDP (FwMark) and reply packets
+#         of inbound non-P2P connections marked in chain in (TS_M_REPLY_MARK) are left alone.
+#         Note on --uid-backstop: no ip rule bypass is added for TS_M_REPLY_MARK, so when
+#         --uid-backstop (priority 21822) is enabled, replies to destinations without a more-specific
+#         route in table main (matched at priority 21820 suppress_prefixlength 0) still hit table
+#         51820. Connected LAN/Tailscale subnets still match priority 21820.
+#   out6  the slice uses IPv6 only for loopback, link-local, ULA, and reply packets of inbound
+#         non-P2P connections marked in chain in (the tunnel carries IPv4)
 #   kill  marked packets that would leave through another interface to a non-local, non-LAN
-#         address are dropped (oifname is final only in postrouting)
+#         address are dropped (oifname is final only in postrouting); reply packets of inbound
+#         non-P2P connections marked in chain in return before the drop rules
 #   nat   marked packets that leave through the tunnel get the tunnel address as source
-#   in    the tunnel accepts replies and the Lightning port only
+#   in    the tunnel accepts replies and the Lightning port only; inbound non-loopback, non-tunnel
+#         non-P2P TCP connections to the slice get TS_M_REPLY_MARK for symmetric reply routing
 ts_m_render_ruleset() {
     local slice="${1:-$TS_M_SLICE}" level="${2:-1}"
     local iface="$TS_M_IFACE" mark="$TS_M_MARK" mask="$TS_M_MASK" keep="$TS_M_KEEP"
-    local sock setmark_ct setmark_pkt
+    local reply_mark="$TS_M_REPLY_MARK"
+    local sock setmark_ct setmark_pkt setreply_ct reply_bypass
     if [[ ! "$slice" =~ ^[A-Za-z0-9_.@:-]+(/[A-Za-z0-9_.@:-]+)*$ ]] || [[ ! "$level" =~ ^[1-9]$ ]]; then
         return 1
     fi
     sock="socket cgroupv2 level ${level} \"${slice}\""
     setmark_ct="ct mark set ct mark and ${keep} or ${mark}"
     setmark_pkt="meta mark set meta mark and ${keep} or ${mark}"
+    setreply_ct="ct mark set ct mark and ${keep} or ${reply_mark}"
+    reply_bypass="ct state established,related ct direction reply ct mark and ${mask} == ${reply_mark} return"
     cat <<EOF
 add table inet ${TS_M_NFT_TABLE}
 delete table inet ${TS_M_NFT_TABLE}
@@ -5759,16 +5813,19 @@ table inet ${TS_M_NFT_TABLE} {
 	chain out {
 		type route hook output priority mangle; policy accept;
 		meta mark and ${mask} == ${TS_M_WG_FWMARK} return
+		${reply_bypass}
 		ct state new ${sock} fib daddr type != local ip daddr != @lan4 ${setmark_ct}
 		${sock} fib daddr type != local ip daddr != @lan4 ${setmark_pkt}
 		ct mark and ${mask} == ${mark} ${setmark_pkt}
 	}
 	chain out6 {
 		type filter hook output priority filter; policy accept;
+		${reply_bypass}
 		${sock} ip6 daddr != @lan6 counter drop
 	}
 	chain kill {
 		type filter hook postrouting priority filter; policy accept;
+		${reply_bypass}
 		meta mark and ${mask} == ${mark} oifname != "${iface}" fib daddr type != local ip daddr != @lan4 counter drop
 		ct mark and ${mask} == ${mark} oifname != "${iface}" fib daddr type != local ip daddr != @lan4 counter drop
 	}
@@ -5781,6 +5838,7 @@ table inet ${TS_M_NFT_TABLE} {
 		iifname "${iface}" ct state established,related accept
 		iifname "${iface}" tcp dport ${TS_M_LN_PORT} accept
 		iifname "${iface}" counter drop
+		iifname != "lo" iifname != "${iface}" ct state new ${sock} tcp dport != { ${TS_M_LN_P2P_PORTS} } ${setreply_ct}
 	}
 }
 EOF
@@ -7349,7 +7407,7 @@ ts_m_cmd_mynode_lnd_pre() {
     local conflict_listen=0 dup_listen=0 dup_exthost=0 fix_listen=0 fix_exthosts=0
     local add_streamiso="" add_skipproxy=""
     local add_listens_nl="" want_listens_nl="" add_exthosts_nl=""
-    local tmp mode="" owner=""
+    local tmp="" stage_dir="" stage_tmp="" mode="" owner=""
 
     if [[ -L "$inv_file" ]]; then
         ts_m_log "managed-mynode-lnd-pre: ${TS_M_INVENTORY} is a symlink"
@@ -7551,7 +7609,14 @@ ts_m_cmd_mynode_lnd_pre() {
 
     mode=$(stat -c '%a' "$lnd_conf" 2>/dev/null || echo "640")
     owner=$(stat -c '%u:%g' "$lnd_conf" 2>/dev/null || echo "")
-    tmp="${lnd_conf}.tunnelsats.tmp.$$"
+    stage_dir="${TS_FS_ROOT}${TS_M_RUN_DIR}"
+    if [[ "$EUID" -ne 0 ]] || ! install -d -m 0755 "$stage_dir" 2>/dev/null; then
+        stage_dir="${TMPDIR:-/tmp}"
+    fi
+    if ! stage_tmp=$(mktemp "${stage_dir}/mynode-lnd-conf.XXXXXX" 2>/dev/null); then
+        ts_m_log "managed-mynode-lnd-pre: failed to allocate staging file"
+        exit 1
+    fi
     if ! awk \
         -v fix_listen="$fix_listen" \
         -v add_listens_nl="$add_listens_nl" \
@@ -7656,19 +7721,73 @@ ts_m_cmd_mynode_lnd_pre() {
                 if (add_streamiso != "") print "tor.streamisolation=" add_streamiso
                 if (add_skipproxy != "") print "tor.skip-proxy-for-clearnet-targets=" add_skipproxy
             }
-        }' "$lnd_conf" > "$tmp" 2>/dev/null; then
-        rm -f "$tmp" 2>/dev/null || true
+        }' "$lnd_conf" > "$stage_tmp" 2>/dev/null; then
+        rm -f "$stage_tmp" 2>/dev/null || true
         ts_m_log "managed-mynode-lnd-pre: failed to stage reconciled /mnt/hdd/mynode/lnd/lnd.conf"
         exit 1
     fi
-    chmod "$mode" "$tmp" 2>/dev/null || chmod 0640 "$tmp" 2>/dev/null || true
-    if [[ -n "$owner" ]] && [[ "$EUID" -eq 0 ]]; then
-        chown "$owner" "$tmp" 2>/dev/null || chown "${TS_M_INV_USER}:bitcoin" "$tmp" 2>/dev/null || true
-    fi
-    if ! mv -f "$tmp" "$lnd_conf" 2>/dev/null; then
-        rm -f "$tmp" 2>/dev/null || true
-        ts_m_log "managed-mynode-lnd-pre: failed to update /mnt/hdd/mynode/lnd/lnd.conf"
-        exit 1
+    if [[ "$EUID" -eq 0 ]] && [[ -z "$TS_FS_ROOT" ]] && id -u bitcoin >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+        if ! runuser -u bitcoin -g bitcoin -- python3 - "$lnd_conf" "$mode" 3< "$stage_tmp" <<'PY' 2>/dev/null
+import os, secrets, sys
+target, mode_s = sys.argv[1:3]
+if os.path.islink(target):
+    sys.exit(1)
+with os.fdopen(3, "rb") as f_in:
+    data = f_in.read()
+try:
+    mode = int(mode_s, 8)
+except ValueError:
+    mode = 0o640
+tmp = f"{target}.tunnelsats.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+try:
+    with os.fdopen(fd, "wb") as f_out:
+        f_out.write(data)
+        f_out.flush()
+        os.fsync(f_out.fileno())
+    os.chmod(tmp, mode)
+    if os.path.islink(target):
+        raise OSError("Target became symlink")
+    os.replace(tmp, target)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+        then
+            rm -f "$stage_tmp" 2>/dev/null || true
+            ts_m_log "managed-mynode-lnd-pre: failed to update /mnt/hdd/mynode/lnd/lnd.conf as bitcoin"
+            exit 1
+        fi
+        rm -f "$stage_tmp" 2>/dev/null || true
+    else
+        if [[ -L "$lnd_conf" ]]; then
+            rm -f "$stage_tmp" 2>/dev/null || true
+            ts_m_log "managed-mynode-lnd-pre: refusing symlinked /mnt/hdd/mynode/lnd/lnd.conf"
+            exit 1
+        fi
+        if ! tmp=$(mktemp "${lnd_conf}.tunnelsats.tmp.XXXXXX" 2>/dev/null); then
+            rm -f "$stage_tmp" 2>/dev/null || true
+            ts_m_log "managed-mynode-lnd-pre: failed to create temp file for /mnt/hdd/mynode/lnd/lnd.conf"
+            exit 1
+        fi
+        if ! cp "$stage_tmp" "$tmp" 2>/dev/null; then
+            rm -f "$stage_tmp" "$tmp" 2>/dev/null || true
+            ts_m_log "managed-mynode-lnd-pre: failed to copy staged /mnt/hdd/mynode/lnd/lnd.conf"
+            exit 1
+        fi
+        rm -f "$stage_tmp" 2>/dev/null || true
+        chmod "$mode" "$tmp" 2>/dev/null || chmod 0640 "$tmp" 2>/dev/null || true
+        if [[ -n "$owner" ]] && [[ "$EUID" -eq 0 ]]; then
+            chown -h "$owner" "$tmp" 2>/dev/null || chown -h "${TS_M_INV_USER}:bitcoin" "$tmp" 2>/dev/null || true
+        fi
+        if [[ -L "$lnd_conf" ]] || ! mv -f "$tmp" "$lnd_conf" 2>/dev/null; then
+            rm -f "$tmp" 2>/dev/null || true
+            ts_m_log "managed-mynode-lnd-pre: failed to update /mnt/hdd/mynode/lnd/lnd.conf"
+            exit 1
+        fi
     fi
 
     cur_listens=()
@@ -10934,12 +11053,12 @@ ts_v_check_slice() {
             named=$((named + 1))
         fi
     done < <(printf '%s\n' "$live")
-    if [[ "$named" -ne 3 ]]; then
-        ts_v_add slice_id unsafe fail "the rules name ${TS_M_SLICE} ${named} of 3 times (a stale cgroup id is listed as a number)"
+    if [[ "$named" -ne 4 ]]; then
+        ts_v_add slice_id unsafe fail "the rules name ${TS_M_SLICE} ${named} of 4 times (a stale cgroup id is listed as a number)"
     elif [[ -n "$TS_M_ATT_SLICE_ID" ]] && [[ "$cur" != "$TS_M_ATT_SLICE_ID" ]]; then
         ts_v_add slice_id unsafe fail "slice id ${cur} differs from the attested ${TS_M_ATT_SLICE_ID}"
     else
-        ts_v_add slice_id unsafe pass "${TS_M_SLICE} id ${cur}, named by all 3 slice rules"
+        ts_v_add slice_id unsafe pass "${TS_M_SLICE} id ${cur}, named by all 4 slice rules"
     fi
 }
 

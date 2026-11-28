@@ -54,7 +54,12 @@ EOF
         id() { echo 1001; }
         ip() {
             if [[ "$1" == "route" ]]; then
+                echo "default via 192.168.1.1 dev eth0 proto dhcp metric 100"
                 echo "192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.10"
+                echo "10.9.0.0/24 dev tunnelsatsv2 proto kernel scope link"
+                echo "198.18.1.0/30 dev eth1 proto kernel scope link src 198.18.1.1"
+                echo "blackhole 198.51.100.0/24"
+                echo "0.0.0.0/0 dev eth0"
             fi
             return 0
         }
@@ -95,8 +100,8 @@ test_strip "::/0" "^#AllowedIPs = ::/0 (removed: ipv6 disabled)$" "Standalone ::
 test_strip "10.0.0.0/8, ::/0, 192.168.1.0/24" "^AllowedIPs = 10.0.0.0/8, 192.168.1.0/24$" "Middle ::/0"
 test_strip "0.0.0.0/0" "^AllowedIPs = 0.0.0.0/0$" "IPv4 only (no change)"
 
-echo "Testing scoped IPv6 blocking when host IPv6 is enabled..."
-for platform in baremetal raspiblitz; do
+echo "Testing scoped IPv6 blocking and symmetric reply routing when host IPv6 is enabled..."
+for platform in baremetal raspiblitz mynode; do
     tmp_dir=$(mktemp -d)
     run_configure_wireguard "0.0.0.0/0, ::/0" "0" "$platform" "$tmp_dir"
     conf="$tmp_dir/tunnelsatsv2.conf"
@@ -117,10 +122,45 @@ for platform in baremetal raspiblitz; do
     else
         pass "[$platform] configure_wireguard does not create .tunnelsats-ipv6-disabled"
     fi
-    if grep -q "nft add table inet %i" "$conf" && grep -q "meta cgroup 1118498 ip6 daddr !=" "$conf" && grep -q "meta skuid 1001 ip6 daddr !=" "$conf"; then
-        pass "[$platform] configure_wireguard emits scoped inet IPv6 output drop rules (cgroup and skuid)"
+    if grep -q 'add set ip %i lan4 { type ipv4_addr; flags interval; auto-merge; elements = {' "$conf" \
+        && grep -q '100\.64\.0\.0/10' "$conf" \
+        && grep -q '198\.18\.1\.0/30' "$conf" \
+        && ! grep -q '198\.51\.100\.0/24' "$conf" \
+        && ! grep -q '10\.9\.0\.0/24.*lan4' "$conf"; then
+        pass "[$platform] configure_wireguard defines overlap-safe auto-merge @lan4 set with 100.64.0.0/10 and validated routes"
     else
-        fail "[$platform] configure_wireguard is missing scoped inet IPv6 output drop rules"
+        fail "[$platform] configure_wireguard is missing overlap-safe auto-merge @lan4 set"
+    fi
+    if grep -q 'insert rule ip %i nat skuid bitcoin meta cgroup 1118498 fib daddr type != local ip daddr != @lan4 meta oifname != %i counter drop' "$conf" \
+        && grep -q 'insert rule ip %i nat fib daddr type != local ip daddr != @lan4 oifname != %i ct mark and 0xff000000 == 0x1000000 drop' "$conf"; then
+        pass "[$platform] configure_wireguard references @lan4 in both killswitchNonDocker and nat"
+    else
+        fail "[$platform] configure_wireguard does not reference @lan4 in killswitchNonDocker and nat"
+    fi
+    if grep -q 'add rule ip %i prerouting ct mark and 0xff000000 == 0x1000000 meta mark set meta mark and 0x00ffffff or 0x1000000' "$conf" \
+        && ! grep -q 'add rule ip %i prerouting meta mark set ct mark' "$conf"; then
+        pass "[$platform] configure_wireguard preserves 0x04000000 and lower 24-bit marks in ip %i prerouting"
+    else
+        fail "[$platform] configure_wireguard did not tighten ip %i prerouting mark restoration"
+    fi
+    if grep -q 'add rule ip %i mangle ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return' "$conf" \
+        && grep -q 'add rule ip %i mangle ct state established,related ct direction reply tcp sport { 8080, 10009, 10080 } return' "$conf" \
+        && ! grep -q 'tcp sport != { 8080, 10009 }' "$conf"; then
+        pass "[$platform] configure_wireguard guards ip %i mangle with reply-only 0x4000000 and { 8080, 10009, 10080 } rules"
+    else
+        fail "[$platform] configure_wireguard is missing reply-only rules or 10080 in ip %i mangle"
+    fi
+    if grep -q 'add chain inet %i in { type filter hook input priority filter - 1; policy accept; } ; add rule inet %i in iifname != lo iifname != %i ct state new tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x4000000' "$conf"; then
+        pass "[$platform] configure_wireguard emits chain inet %i in non-P2P reply marker"
+    else
+        fail "[$platform] configure_wireguard is missing chain inet %i in non-P2P reply marker"
+    fi
+    if grep -q "nft add table inet %i" "$conf" \
+        && grep -q 'add chain inet %i out6 { type filter hook output priority filter - 1; policy accept; } ; add rule inet %i out6 ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return ; add rule inet %i out6 meta cgroup 1118498 ip6 daddr !=' "$conf" \
+        && grep -q "meta skuid 1001 ip6 daddr !=" "$conf"; then
+        pass "[$platform] configure_wireguard emits scoped inet IPv6 output drop rules with reply-only bypass"
+    else
+        fail "[$platform] configure_wireguard is missing scoped inet IPv6 output drop rules or reply-only bypass"
     fi
     if grep -q "PostDown = nft delete table inet %i" "$conf"; then
         pass "[$platform] configure_wireguard cleans up inet table in PostDown"

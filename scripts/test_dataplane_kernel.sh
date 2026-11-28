@@ -200,9 +200,10 @@ write_helpers() {
 #!/usr/bin/env python3
 """Stub Lightning daemon for the kernel tests (lnd.service, user bitcoin).
 
-Listens on 0.0.0.0:9735 like a node and answers every connection with a banner. A control API
-on 127.0.0.1:9911 makes the daemon, or a child process it starts (like a CLN subdaemon), open
-outbound connections, and runs a loop of short connections to a peer (a gossip stand-in).
+Listens dual-stack on [::]:9735, [::]:9736, [::]:10009 and [::]:10080 (with IPv4 fallback) and
+answers every connection with a banner. A control API on 127.0.0.1:9911 makes the daemon, or a
+child process it starts (like a CLN subdaemon), open outbound connections, and runs a loop of short
+connections to a peer (a gossip stand-in).
 """
 import json, os, socket, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -223,15 +224,22 @@ print(json.dumps({"pid": os.getpid(), "cgroup": cg[0] if cg else "", "body": bod
 gossip = {"run": False, "attempts": 0, "connected": 0}
 
 
-def p2p():
-    srv = socket.socket()
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", 9735))
+def listen_banner(port, banner):
+    try:
+        srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        srv.bind(("::", port))
+    except OSError:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("0.0.0.0", port))
     srv.listen(64)
+    payload = (banner + "\n").encode()
     while True:
         conn, _ = srv.accept()
         try:
-            conn.sendall(b"TS-STUB-LN\n")
+            conn.sendall(payload)
         except OSError:
             pass
         finally:
@@ -296,7 +304,13 @@ class Ctl(BaseHTTPRequestHandler):
         pass
 
 
-threading.Thread(target=p2p, daemon=True).start()
+for port, banner in (
+    (9735, "TS-STUB-LN"),
+    (9736, "TS-STUB-LN-9736"),
+    (10009, "TS-STUB-GRPC"),
+    (10080, "TS-STUB-REST"),
+):
+    threading.Thread(target=listen_banner, args=(port, banner), daemon=True).start()
 ThreadingHTTPServer(("127.0.0.1", 9911), Ctl).serve_forever()
 EOF
     cat > "$CI_DIR/echo.py" <<'EOF'
@@ -412,7 +426,7 @@ setup_topology() {
     for a in 203.0.113.10 203.0.113.11 203.0.113.20 203.0.113.30; do
         nsx ts-net ip addr add "${a}/32" dev lo
     done
-    for a in 2001:db8:113::10 2001:db8:113::40; do
+    for a in 2001:db8:113::10 2001:db8:113::30 2001:db8:113::40; do
         nsx ts-net ip -6 addr add "${a}/128" dev lo nodad
     done
     # Underlay: host <-> ts-srv
@@ -608,6 +622,10 @@ stub_egress() {
     json_get "$(stub_get "/egress?url=${ECHO1}")" 'd.get("body", "")'
 }
 
+stub_egress6() {
+    json_get "$(stub_get "/egress?url=http://%5B2001:db8:113::10%5D/")" 'd.get("body", "")'
+}
+
 wait_stub() {
     for _ in $(seq 1 50); do
         if curl -s --max-time 2 -o /dev/null "http://127.0.0.1:9911/nothing" 2>/dev/null; then
@@ -687,6 +705,31 @@ try:
     print(s.recv(64).decode().strip())
 except OSError:
     print("")
+EOF
+}
+
+home_banner() {
+    local fam="$1" src="$2" dst="$3" port="$4"
+    nsx ts-net python3 - "$fam" "$src" "$dst" "$port" <<'EOF' 2>/dev/null || true
+import socket, sys
+fam = socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET
+src, dst, port = sys.argv[2], sys.argv[3], int(sys.argv[4])
+s = socket.socket(fam, socket.SOCK_STREAM)
+s.settimeout(3)
+try:
+    s.bind((src, 0))
+    s.connect((dst, port))
+    chunks = []
+    while True:
+        data = s.recv(64)
+        if not data:
+            break
+        chunks.append(data)
+    print(b"".join(chunks).decode().strip())
+except OSError:
+    print("")
+finally:
+    s.close()
 EOF
 }
 
@@ -877,6 +920,28 @@ assert_contains "$ST_OUT" "Protected" "S1: status reports Protected"
 
 step "S2 inbound through the tunnel"
 assert_equals "TS-STUB-LN" "$(inbound_banner)" "S2: a peer on the internet reaches the stub through ${SERVER_ADDR}:${VPN_PORT}"
+
+step "S2b symmetric reply-only routing for RPC/REST (IPv4 non-lan4 and IPv6 GUA) while direct P2P and outbound stay blocked"
+# Positive checks: non-P2P inbound TCP connections over ts-home receive symmetric replies
+assert_equals "TS-STUB-REST" "$(home_banner 4 203.0.113.30 "$HOME_ADDR" 10080)" "S2b: IPv4 non-lan4 client reaches REST port 10080 symmetrically"
+assert_equals "TS-STUB-GRPC" "$(home_banner 4 203.0.113.30 "$HOME_ADDR" 10009)" "S2b: IPv4 non-lan4 client reaches gRPC port 10009 symmetrically"
+assert_equals "TS-STUB-REST" "$(home_banner 6 2001:db8:1::2 2001:db8:1::1 10080)" "S2b: IPv6 GUA LAN client reaches REST port 10080 symmetrically"
+assert_equals "TS-STUB-GRPC" "$(home_banner 6 2001:db8:1::2 2001:db8:1::1 10009)" "S2b: IPv6 GUA LAN client reaches gRPC port 10009 symmetrically"
+assert_equals "TS-STUB-REST" "$(home_banner 6 2001:db8:113::30 2001:db8:1::1 10080)" "S2b: IPv6 GUA remote client reaches REST port 10080 symmetrically"
+assert_equals "TS-STUB-GRPC" "$(home_banner 6 2001:db8:113::30 2001:db8:1::1 10009)" "S2b: IPv6 GUA remote client reaches gRPC port 10009 symmetrically"
+# Reset outside counter after intentional symmetric replies finish 4-way close
+sleep 0.2
+reset_outside_counter
+# Negative checks: direct inbound P2P (9735/9736) and outbound NEW IPv4/IPv6 remain blocked on ts-home
+assert_equals "" "$(home_banner 4 203.0.113.30 "$HOME_ADDR" 9735)" "S2b: direct inbound IPv4 P2P port 9735 over ts-home is blocked"
+assert_equals "" "$(home_banner 4 203.0.113.30 "$HOME_ADDR" 9736)" "S2b: direct inbound IPv4 P2P port 9736 over ts-home is blocked"
+assert_equals "" "$(home_banner 6 2001:db8:1::2 2001:db8:1::1 9735)" "S2b: direct inbound IPv6 GUA LAN P2P port 9735 over ts-home is blocked"
+assert_equals "" "$(home_banner 6 2001:db8:1::2 2001:db8:1::1 9736)" "S2b: direct inbound IPv6 GUA LAN P2P port 9736 over ts-home is blocked"
+assert_equals "" "$(home_banner 6 2001:db8:113::30 2001:db8:1::1 9735)" "S2b: direct inbound IPv6 GUA remote P2P port 9735 over ts-home is blocked"
+assert_equals "" "$(home_banner 6 2001:db8:113::30 2001:db8:1::1 9736)" "S2b: direct inbound IPv6 GUA remote P2P port 9736 over ts-home is blocked"
+assert_equals "$SERVER_ADDR" "$(stub_egress)" "S2b: outbound NEW IPv4 still leaves through the tunnel"
+assert_equals "" "$(stub_egress6)" "S2b: outbound NEW IPv6 remains blocked"
+assert_equals "0" "$(outside_count)" "S2b: zero packets leaked over ts-home during direct P2P and outbound checks"
 
 step "S3 tunnel stopped"
 systemctl stop wg-quick@tunnelsatsv2.service
@@ -1294,9 +1359,6 @@ if ! systemctl is-active --quiet lnd.service; then
     systemctl start lnd.service
 fi
 wait_stub || true
-stub_egress6() {
-    json_get "$(stub_get "/egress?url=http://%5B2001:db8:113::10%5D/")" 'd.get("body", "")'
-}
 root_egress6() {
     curl -g -s -6 --connect-timeout 4 --max-time 6 "http://[2001:db8:113::10]/" 2>/dev/null | tr -d '[:space:]' || true
 }
@@ -1322,6 +1384,15 @@ sysctl -q -w net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6
 assert_equals "2001:db8:1::1" "$(root_egress6)" "S14: root outside the node user keeps native IPv6"
 assert_equals "" "$(stub_egress6)" "S14: the Lightning stub cannot reach IPv6 peers even with host IPv6 enabled"
 assert_equals "0" "$(outside_count)" "S14: zero packets from the Lightning user left through ts-home"
+# Unmanaged symmetric IPv6 GUA reply-only routing on REST port 10080 while direct P2P and outbound IPv6 stay blocked
+assert_equals "TS-STUB-REST" "$(home_banner 6 2001:db8:1::2 2001:db8:1::1 10080)" "S14: unmanaged IPv6 GUA LAN client reaches REST port 10080 symmetrically"
+assert_equals "TS-STUB-REST" "$(home_banner 6 2001:db8:113::30 2001:db8:1::1 10080)" "S14: unmanaged IPv6 GUA remote client reaches REST port 10080 symmetrically"
+sleep 0.2
+reset_outside_counter
+assert_equals "" "$(home_banner 6 2001:db8:113::30 2001:db8:1::1 9735)" "S14: unmanaged direct inbound IPv6 P2P port 9735 is blocked"
+assert_equals "" "$(home_banner 6 2001:db8:113::30 2001:db8:1::1 9736)" "S14: unmanaged direct inbound IPv6 P2P port 9736 is blocked"
+assert_equals "" "$(stub_egress6)" "S14: unmanaged outbound IPv6 remains blocked after symmetric reply checks"
+assert_equals "0" "$(outside_count)" "S14: zero unmanaged IPv6 packets leaked over ts-home during negative checks"
 # Simulate the documented fresh download-and-run flow (non-executable script inside a 0700 directory, no /usr/local/sbin/tunnelsats)
 mkdir -p -m 0700 "$WORK/fresh-dl"
 cp "$TS" "$WORK/fresh-dl/tunnelsats.sh"

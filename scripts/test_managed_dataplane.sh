@@ -462,16 +462,19 @@ table inet tunnelsats {
 	chain out {
 		type route hook output priority mangle; policy accept;
 		meta mark and 0xff000000 == 0x02000000 return
+		ct state established,related ct direction reply ct mark and 0xff000000 == 0x04000000 return
 		ct state new socket cgroupv2 level 1 "tunnelsats.slice" fib daddr type != local ip daddr != @lan4 ct mark set ct mark and 0x00ffffff or 0x01000000
 		socket cgroupv2 level 1 "tunnelsats.slice" fib daddr type != local ip daddr != @lan4 meta mark set meta mark and 0x00ffffff or 0x01000000
 		ct mark and 0xff000000 == 0x01000000 meta mark set meta mark and 0x00ffffff or 0x01000000
 	}
 	chain out6 {
 		type filter hook output priority filter; policy accept;
+		ct state established,related ct direction reply ct mark and 0xff000000 == 0x04000000 return
 		socket cgroupv2 level 1 "tunnelsats.slice" ip6 daddr != @lan6 counter drop
 	}
 	chain kill {
 		type filter hook postrouting priority filter; policy accept;
+		ct state established,related ct direction reply ct mark and 0xff000000 == 0x04000000 return
 		meta mark and 0xff000000 == 0x01000000 oifname != "tunnelsatsv2" fib daddr type != local ip daddr != @lan4 counter drop
 		ct mark and 0xff000000 == 0x01000000 oifname != "tunnelsatsv2" fib daddr type != local ip daddr != @lan4 counter drop
 	}
@@ -484,16 +487,33 @@ table inet tunnelsats {
 		iifname "tunnelsatsv2" ct state established,related accept
 		iifname "tunnelsatsv2" tcp dport 9735 accept
 		iifname "tunnelsatsv2" counter drop
+		iifname != "lo" iifname != "tunnelsatsv2" ct state new socket cgroupv2 level 1 "tunnelsats.slice" tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x04000000
 	}
 }
 EOF
 )
 assert_equals "$expected_ruleset" "$SN_OUT" "Ruleset: the corrected design as one transaction (add, delete, define)"
+assert_equals "3" "$(printf '%s\n' "$SN_OUT" | grep -c 'ct state established,related ct direction reply ct mark and 0xff000000 == 0x04000000 return')" \
+    "Ruleset: symmetric reply-only 0x04000000 bypass present in out, out6, and kill"
+assert_contains "$SN_OUT" 'iifname != "lo" iifname != "tunnelsatsv2" ct state new socket cgroupv2 level 1 "tunnelsats.slice" tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x04000000' \
+    "Ruleset: chain in marks non-loopback, non-tunnel, non-P2P inbound TCP connections with 0x04000000"
 
 run_snippet "$fx" 'ts_m_render_ruleset "system.slice" 1 | grep -c "socket cgroupv2 level 1 \"system.slice\""'
-assert_equals "3" "$SN_OUT" "Ruleset: the probe variant references the given cgroup in all three slice rules"
+assert_equals "4" "$SN_OUT" "Ruleset: the probe variant references the given cgroup in all four slice rules"
 run_snippet "$fx" 'ts_m_render_ruleset "bad\"slice" 1'
 assert_equals "1" "$SN_RC" "Ruleset: a cgroup path with a quote is refused"
+
+run_snippet "$fx" 'ts_m_killswitch_apply baremetal lnd lnd.service 1001 0 >/dev/null
+TS_V_ID=(); TS_V_CLASS=(); TS_V_RESULT=(); TS_V_DETAIL=(); TS_M_ATT_SLICE_ID=""
+ts_v_check_slice
+printf "%s:%s\n" "${TS_V_RESULT[0]}" "${TS_V_DETAIL[0]}"
+sed -i "0,/socket cgroupv2 level 1 \"tunnelsats.slice\"/s//socket cgroupv2 level 1 99999/" "$STUB_STATE/nft_table"
+TS_V_ID=(); TS_V_CLASS=(); TS_V_RESULT=(); TS_V_DETAIL=(); TS_M_ATT_SLICE_ID=""
+ts_v_check_slice
+printf "%s:%s\n" "${TS_V_RESULT[0]}" "${TS_V_DETAIL[0]}"'
+assert_contains "$SN_OUT" "pass:tunnelsats.slice id " "Slice check: passes when all 4 slice rules name tunnelsats.slice"
+assert_contains "$SN_OUT" "named by all 4 slice rules" "Slice check: pass detail confirms all 4 slice rules"
+assert_contains "$SN_OUT" "fail:the rules name tunnelsats.slice 3 of 4 times" "Slice check: fails when 1 of 4 slice rules degrades to a numeric cgroup id"
 
 run_snippet "$fx" 'ts_m_render_killswitch_unit lnd.service 1001'
 assert_contains "$SN_OUT" "Type=oneshot" "Kill switch unit: oneshot"
@@ -2103,7 +2123,7 @@ assert_equals "unsafe:skip: not run: emergency rules are present (the verifier r
 assert_equals "" "$(grep -E 'egress4|send 6' "$fx/state/calls" || true)" "verify: no echo or IPv6 probe unit is started"
 run_snippet "$fx" "$human_env cmd_verify"
 assert_contains "$SN_OUT" "Emergency block active: Lightning clearnet traffic blocked, Tor and the local network keep working" "verify (human): emergency text"
-assert_contains "$SN_OUT" "Tool: tunnelsats.sh v3.5.0 (" "verify (human): managed output includes Tool version and sha256 prefix"
+assert_contains "$SN_OUT" "Tool: tunnelsats.sh v3.5.1 (" "verify (human): managed output includes Tool version and sha256 prefix"
 printf 'cgroup /tunnelsats.slice/run-u1.service\nsend 198.18.2.1 sent\n' > "$fx/state/probe_send4"
 verify_doc ""
 assert_json "$doc" '[d["verdict"], d["emergency_block"]]' '["unsafe", true]' "verify: under the emergency block a kill switch datagram that leaves is unsafe"
@@ -2259,7 +2279,7 @@ assert_json "$doc" '[e["code"] + ":" + e["class"] for e in d["errors"]]' '["E_UN
 run_snippet "$fx" "$human_env cmd_verify"
 assert_contains "$SN_OUT" "Standard install: the tunnel is up (handshake 20 s ago) and its kill switch is active while the tunnel stays up. Managed mode keeps it armed across restarts: see https://github.com/Tunnelsats/tunnelsats/blob/main/docs/managed-mode.md." \
     "verify (human): standard install text"
-assert_contains "$SN_OUT" "Tool: tunnelsats.sh v3.5.0 (" "verify (human): standard install output includes Tool version and sha256 prefix"
+assert_contains "$SN_OUT" "Tool: tunnelsats.sh v3.5.1 (" "verify (human): standard install output includes Tool version and sha256 prefix"
 assert_not_contains "$SN_OUT" "Not protected" "verify (human): a standard install with blocked IPv6 is not called not protected"
 
 # Standard install where an IPv6 datagram leaves the host: reported as unsafe (exit 4, E_IPV6_PROBE)
@@ -4271,15 +4291,42 @@ assert_contains "$colon_conf" "listen=0.0.0.0:9735" "17d: reconciled lnd.conf re
 assert_contains "$colon_conf" "listen=0.0.0.0:9736" "17d: reconciled lnd.conf preserves non-conflicting listen=0.0.0.0:9736"
 assert_not_contains "$colon_conf" "listen=:9735" "17d: reconciled lnd.conf removes conflicting listen=:9735"
 
-# Fail-closed when lnd.conf is missing or a symlink
+# Fail-closed when lnd.conf is missing or a symlink (hardened staging & symlink refusal)
 mv "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf" "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf.saved"
 run_snippet "$fx" 'ts_m_cmd_mynode_lnd_pre'
 assert_equals "1" "$SN_RC" "17d: managed-mynode-lnd-pre fails closed (exits 1) when lnd.conf is missing"
-ln -s /dev/null "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
+printf 'SENTINEL_UNTOUCHED\n' > "$fx/lnd_symlink_target.conf"
+ln -s "$fx/lnd_symlink_target.conf" "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
 run_snippet "$fx" 'ts_m_cmd_mynode_lnd_pre'
 assert_equals "1" "$SN_RC" "17d: managed-mynode-lnd-pre fails closed (exits 1) when lnd.conf is a symlink"
-rm -f "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
+assert_equals "SENTINEL_UNTOUCHED" "$(cat "$fx/lnd_symlink_target.conf")" \
+    "17d: managed-mynode-lnd-pre symlink refusal leaves symlink target untouched"
+rm -f "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf" "$fx/lnd_symlink_target.conf"
 mv "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf.saved" "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
+
+# Hardened staging: atomic write preserves mode, replaces inode, and leaves zero staging/temp residue
+mkdir -p "$fx/stage_tmp_check"
+printf '%s\n' "$mn_lnd_conf" > "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
+chmod 0640 "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf"
+before_inode=$(stat -c '%i' "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf")
+run_snippet "$fx" "export TMPDIR='$fx/stage_tmp_check'; ts_m_cmd_mynode_lnd_pre"
+assert_equals "0" "$SN_RC" "17d: hardened managed-mynode-lnd-pre reconciles via staged atomic write"
+after_inode=$(stat -c '%i' "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf")
+if [[ "$before_inode" != "$after_inode" ]]; then
+    pass "17d: hardened managed-mynode-lnd-pre replaces lnd.conf atomically (new inode)"
+else
+    fail "17d: hardened managed-mynode-lnd-pre should replace lnd.conf atomically (inode unchanged)"
+fi
+assert_equals "640" "$(stat -c '%a' "$fx/fs/mnt/hdd/mynode/lnd/lnd.conf")" \
+    "17d: hardened managed-mynode-lnd-pre preserves 0640 permissions on atomic write"
+assert_equals "" "$(find "$fx/stage_tmp_check" "$fx/fs/mnt/hdd/mynode/lnd" -maxdepth 1 \( -name 'mynode-lnd-conf.*' -o -name '*.tunnelsats.tmp.*' \))" \
+    "17d: hardened managed-mynode-lnd-pre cleans up all staging and temp files"
+assert_contains "$(cat "$SCRIPT_UNDER_TEST")" 'install -d -m 0755 "$stage_dir"' \
+    "17d: ts_m_cmd_mynode_lnd_pre keeps /run/tunnelsats mode at 0755"
+assert_contains "$(cat "$SCRIPT_UNDER_TEST")" 'runuser -u bitcoin -g bitcoin -- python3' \
+    "17d: ts_m_cmd_mynode_lnd_pre drops privileges to bitcoin:bitcoin for atomic write when root"
+assert_contains "$(cat "$SCRIPT_UNDER_TEST")" 'os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)' \
+    "17d: ts_m_cmd_mynode_lnd_pre opens temp file with O_CREAT|O_EXCL|O_NOFOLLOW"
 
 # Fail-closed when managed.json is missing or a symlink
 mv "$fx/fs/etc/tunnelsats/managed.json" "$fx/fs/etc/tunnelsats/managed.json.saved"
