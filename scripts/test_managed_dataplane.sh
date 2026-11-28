@@ -502,6 +502,13 @@ run_snippet "$fx" 'ts_m_render_ruleset "system.slice" 1 | grep -c "socket cgroup
 assert_equals "4" "$SN_OUT" "Ruleset: the probe variant references the given cgroup in all four slice rules"
 run_snippet "$fx" 'ts_m_render_ruleset "bad\"slice" 1'
 assert_equals "1" "$SN_RC" "Ruleset: a cgroup path with a quote is refused"
+run_snippet "$fx" 'ts_m_render_ruleset "" 1 "9735, 9736, 9737"'
+assert_equals "0" "$SN_RC" "Ruleset: custom P2P port exclusion list renders cleanly"
+assert_contains "$SN_OUT" 'tcp dport != { 9735, 9736, 9737 }' "Ruleset: chain in excludes extra configured P2P ports from TS_M_REPLY_MARK"
+run_snippet "$fx" 'ts_m_render_ruleset "" 1 "9735; drop"'
+assert_equals "1" "$SN_RC" "Ruleset: invalid P2P port list syntax is refused"
+run_snippet "$fx" 'ts_m_render_ruleset "" 1 "70000"'
+assert_equals "1" "$SN_RC" "Ruleset: out-of-range P2P port (>65535) is refused"
 
 run_snippet "$fx" 'ts_m_killswitch_apply baremetal lnd lnd.service 1001 0 >/dev/null
 TS_V_ID=(); TS_V_CLASS=(); TS_V_RESULT=(); TS_V_DETAIL=(); TS_M_ATT_SLICE_ID=""
@@ -2710,6 +2717,19 @@ mkdir -p "$fx/fs/home/bitcoin/.lnd"
 printf 'listen=0.0.0.0:9736\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
 preflight "$fx"
 assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: Lightning listening on another port than 9735 is refused"
+fx=$(preflight_fixture extra-port)
+mkdir -p "$fx/fs/home/bitcoin/.lnd"
+printf 'listen=0.0.0.0:9735\nlisten=0.0.0.0:9737\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: extra non-loopback P2P listener (9737 alongside 9735) is refused"
+assert_contains "$doc" "9737" "Preflight: extra P2P listener refusal names the unsupported port 9737"
+run_snippet "$fx" 'ts_m_effective_p2p_ports lnd lnd.service'
+assert_equals "9735, 9736, 9737" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports excludes extra configured P2P port 9737"
+printf 'listen=0.0.0.0:9735\nlisten=9738\nlisten=127.0.0.1:9739\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: bare extra P2P port (listen=9738) is refused while loopback 9739 is ignored"
+assert_contains "$doc" "9738" "Preflight: bare extra P2P listener refusal names port 9738"
+assert_not_contains "$doc" "9739" "Preflight: loopback P2P listener 127.0.0.1:9739 is not flagged"
 fx=$(preflight_fixture systemd)
 rm -rf "$fx/fs/run/systemd/system"
 preflight "$fx"
@@ -4323,10 +4343,67 @@ assert_equals "" "$(find "$fx/stage_tmp_check" "$fx/fs/mnt/hdd/mynode/lnd" -maxd
     "17d: hardened managed-mynode-lnd-pre cleans up all staging and temp files"
 assert_contains "$(cat "$SCRIPT_UNDER_TEST")" 'install -d -m 0755 "$stage_dir"' \
     "17d: ts_m_cmd_mynode_lnd_pre keeps /run/tunnelsats mode at 0755"
-assert_contains "$(cat "$SCRIPT_UNDER_TEST")" 'runuser -u bitcoin -g bitcoin -- python3' \
-    "17d: ts_m_cmd_mynode_lnd_pre drops privileges to bitcoin:bitcoin for atomic write when root"
-assert_contains "$(cat "$SCRIPT_UNDER_TEST")" 'os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)' \
-    "17d: ts_m_cmd_mynode_lnd_pre opens temp file with O_CREAT|O_EXCL|O_NOFOLLOW"
+
+# Isolated execution tests of production Python atomic writer (ts_m_mynode_atomic_write):
+# verifies fd 3 pass-through via runuser wrapper, mode preservation, symlink refusal, and error cleanup
+mkdir -p "$fx/py_writer_test/bin" "$fx/py_writer_test/target_dir"
+cat > "$fx/py_writer_test/bin/fake_runuser" <<'EOF'
+#!/bin/bash
+printf '%s\n' "$*" > "$FAKE_RUNUSER_LOG"
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "--" ]]; then
+        shift
+        exec "$@"
+    fi
+    shift
+done
+exit 1
+EOF
+chmod 0755 "$fx/py_writer_test/bin/fake_runuser"
+printf 'staged-by-fd3=true\n' > "$fx/py_writer_test/staged.conf"
+printf 'old-content\n' > "$fx/py_writer_test/lnd.conf"
+chmod 0600 "$fx/py_writer_test/lnd.conf"
+pw_before_inode=$(stat -c '%i' "$fx/py_writer_test/lnd.conf")
+run_snippet "$fx" "FAKE_RUNUSER_LOG='$fx/py_writer_test/runuser.log' ts_m_mynode_atomic_write '$fx/py_writer_test/staged.conf' '$fx/py_writer_test/lnd.conf' 640 '$fx/py_writer_test/bin/fake_runuser' -u bitcoin -g bitcoin --"
+assert_equals "0" "$SN_RC" "17d: ts_m_mynode_atomic_write executes Python writer via runuser wrapper and fd 3"
+assert_equals "-u bitcoin -g bitcoin -- python3 - $fx/py_writer_test/lnd.conf 640" "$(cat "$fx/py_writer_test/runuser.log")" \
+    "17d: ts_m_mynode_atomic_write invokes wrapper with exact bitcoin:bitcoin python3 arguments"
+assert_equals "staged-by-fd3=true" "$(cat "$fx/py_writer_test/lnd.conf")" \
+    "17d: ts_m_mynode_atomic_write writes staged fd 3 payload to target"
+assert_equals "640" "$(stat -c '%a' "$fx/py_writer_test/lnd.conf")" \
+    "17d: ts_m_mynode_atomic_write enforces requested 0640 mode via os.chmod"
+pw_after_inode=$(stat -c '%i' "$fx/py_writer_test/lnd.conf")
+if [[ "$pw_before_inode" != "$pw_after_inode" ]]; then
+    pass "17d: ts_m_mynode_atomic_write atomically replaces target inode"
+else
+    fail "17d: ts_m_mynode_atomic_write did not atomically replace target inode"
+fi
+assert_equals "" "$(find "$fx/py_writer_test" -maxdepth 1 -name '*.tunnelsats.tmp.*')" \
+    "17d: ts_m_mynode_atomic_write leaves no temp files after success"
+
+# Python writer symlink target refusal
+printf 'SYMLINK_SENTINEL\n' > "$fx/py_writer_test/sentinel.conf"
+ln -s "$fx/py_writer_test/sentinel.conf" "$fx/py_writer_test/link.conf"
+run_snippet "$fx" "ts_m_mynode_atomic_write '$fx/py_writer_test/staged.conf' '$fx/py_writer_test/link.conf' 640"
+if [[ "$SN_RC" -ne 0 ]]; then
+    pass "17d: ts_m_mynode_atomic_write refuses symlink target (exit $SN_RC)"
+else
+    fail "17d: ts_m_mynode_atomic_write must refuse symlink target"
+fi
+assert_equals "SYMLINK_SENTINEL" "$(cat "$fx/py_writer_test/sentinel.conf")" \
+    "17d: ts_m_mynode_atomic_write symlink refusal leaves sentinel target untouched"
+assert_equals "" "$(find "$fx/py_writer_test" -maxdepth 1 -name '*.tunnelsats.tmp.*')" \
+    "17d: ts_m_mynode_atomic_write leaves no temp files after symlink refusal"
+
+# Python writer cleanup on os.replace failure (target is a directory)
+run_snippet "$fx" "ts_m_mynode_atomic_write '$fx/py_writer_test/staged.conf' '$fx/py_writer_test/target_dir' 640"
+if [[ "$SN_RC" -ne 0 ]]; then
+    pass "17d: ts_m_mynode_atomic_write fails cleanly when os.replace raises on directory target"
+else
+    fail "17d: ts_m_mynode_atomic_write should fail when target is a directory"
+fi
+assert_equals "" "$(find "$fx/py_writer_test" -maxdepth 1 -name '*.tunnelsats.tmp.*')" \
+    "17d: ts_m_mynode_atomic_write unlinks temp file on os.replace failure"
 
 # Fail-closed when managed.json is missing or a symlink
 mv "$fx/fs/etc/tunnelsats/managed.json" "$fx/fs/etc/tunnelsats/managed.json.saved"

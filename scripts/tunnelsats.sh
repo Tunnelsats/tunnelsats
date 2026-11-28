@@ -1622,6 +1622,8 @@ configure_wireguard() {
     
     local killswitchNonDocker=""
     local killswitchNonDocker6=""
+    local legacy_p2p_ports=""
+    legacy_p2p_ports=$(ts_legacy_p2p_ports)
     # Node uid for the guard's blackhole ip rule fallback (emergency block without nft)
     local failclosed_host_uid
     failclosed_host_uid=$(resolve_failclosed_host_uid)
@@ -1664,7 +1666,7 @@ PostUp = nft \"add chain ip %i nat { type nat hook postrouting priority srcnat -
 ${killswitchNonDocker}PostUp = nft \"add chain ip %i postroutingmangle { type filter hook postrouting priority mangle -1; policy accept; } ; add rule ip %i postroutingmangle meta mark and 0xff000000 == 0x1000000 ct mark set meta mark and 0x00ffffff xor 0x1000000\"
 PostUp = nft \"add chain ip %i input { type filter hook input priority filter -1; policy accept; } ; add rule ip %i input iifname %i ct state established,related counter accept ; add rule ip %i input iifname %i tcp dport != 9735 counter drop ; add rule ip %i input iifname %i udp dport != 9735 counter drop\"
 PostUp = nft add table inet %i
-PostUp = nft \"add chain inet %i in { type filter hook input priority filter - 1; policy accept; } ; add rule inet %i in iifname != lo iifname != %i ct state new tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x4000000\"
+PostUp = nft \"add chain inet %i in { type filter hook input priority filter - 1; policy accept; } ; add rule inet %i in iifname != lo iifname != %i ct state new tcp dport != { $legacy_p2p_ports } ct mark set ct mark and 0x00ffffff or 0x4000000\"
 PostUp = nft \"add chain inet %i out6 { type filter hook output priority filter - 1; policy accept; } ; add rule inet %i out6 ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return ; add rule inet %i out6 meta cgroup 1118498 ip6 daddr != { ::1/128, fc00::/7, fe80::/10 } counter drop${killswitchNonDocker6}\"
 PostUp = $route_guard release 10.9.9.0/25 $failclosed_host_uid
 
@@ -5779,13 +5781,21 @@ ts_m_inventory_present() {
 #   in    the tunnel accepts replies and the Lightning port only; inbound non-loopback, non-tunnel
 #         non-P2P TCP connections to the slice get TS_M_REPLY_MARK for symmetric reply routing
 ts_m_render_ruleset() {
-    local slice="${1:-$TS_M_SLICE}" level="${2:-1}"
+    local slice="${1:-$TS_M_SLICE}" level="${2:-1}" p2p_ports="${3:-$TS_M_LN_P2P_PORTS}"
     local iface="$TS_M_IFACE" mark="$TS_M_MARK" mask="$TS_M_MASK" keep="$TS_M_KEEP"
     local reply_mark="$TS_M_REPLY_MARK"
-    local sock setmark_ct setmark_pkt setreply_ct reply_bypass
+    local sock setmark_ct setmark_pkt setreply_ct reply_bypass p
     if [[ ! "$slice" =~ ^[A-Za-z0-9_.@:-]+(/[A-Za-z0-9_.@:-]+)*$ ]] || [[ ! "$level" =~ ^[1-9]$ ]]; then
         return 1
     fi
+    if [[ ! "$p2p_ports" =~ ^[1-9][0-9]{0,4}(,[[:space:]]*[1-9][0-9]{0,4})*$ ]]; then
+        return 1
+    fi
+    for p in ${p2p_ports//,/ }; do
+        if (( p < 1 || p > 65535 )); then
+            return 1
+        fi
+    done
     sock="socket cgroupv2 level ${level} \"${slice}\""
     setmark_ct="ct mark set ct mark and ${keep} or ${mark}"
     setmark_pkt="meta mark set meta mark and ${keep} or ${mark}"
@@ -5838,7 +5848,7 @@ table inet ${TS_M_NFT_TABLE} {
 		iifname "${iface}" ct state established,related accept
 		iifname "${iface}" tcp dport ${TS_M_LN_PORT} accept
 		iifname "${iface}" counter drop
-		iifname != "lo" iifname != "${iface}" ct state new ${sock} tcp dport != { ${TS_M_LN_P2P_PORTS} } ${setreply_ct}
+		iifname != "lo" iifname != "${iface}" ct state new ${sock} tcp dport != { ${p2p_ports} } ${setreply_ct}
 	}
 }
 EOF
@@ -6434,7 +6444,9 @@ ts_m_killswitch_apply() {
         return 1
     fi
     rsfile="${TS_FS_ROOT}${TS_M_RULESET_FILE}"
-    if ! ts_m_render_ruleset > "$rsfile"; then
+    local p2p_ports=""
+    p2p_ports=$(ts_m_effective_p2p_ports "$impl" "$unit")
+    if ! ts_m_render_ruleset "" 1 "$p2p_ports" > "$rsfile"; then
         TS_M_ERROR="cannot write ${TS_M_RULESET_FILE}"
         return 1
     fi
@@ -7257,7 +7269,9 @@ ts_m_cmd_verifier() {
         ts_m_log "cannot take ${TS_M_LOCK}; check skipped"
         exit 1
     fi
-    if ts_m_ensure_run_dir && ts_m_render_ruleset > "${TS_FS_ROOT}${TS_M_RULESET_FILE}"; then
+    local p2p_ports=""
+    p2p_ports=$(ts_m_effective_p2p_ports "$TS_M_INV_IMPL" "$TS_M_INV_UNIT")
+    if ts_m_ensure_run_dir && ts_m_render_ruleset "" 1 "$p2p_ports" > "${TS_FS_ROOT}${TS_M_RULESET_FILE}"; then
         ts_m_kernel_readback "${TS_FS_ROOT}${TS_M_RULESET_FILE}" "$TS_M_INV_BACKSTOP" "$TS_M_INV_UID"
         drift=("${TS_M_DRIFT[@]}")
     else
@@ -7384,6 +7398,43 @@ ts_m_reresolve_endpoint() {
         ts_m_log "could not update endpoint of ${TS_M_IFACE} to ${ip}:${port} (${host})"
     fi
     return 0
+}
+
+# Atomically writes staged file $1 (passed over fd 3) to target $2 with octal mode $3 using
+# O_CREAT|O_EXCL|O_NOFOLLOW, fsync, and os.replace, refusing symlink targets before and after
+# writing. Optional prefix arguments ($4+) run before python3 (e.g. runuser -u bitcoin -g bitcoin --).
+ts_m_mynode_atomic_write() {
+    local stage_tmp="$1" target="$2" mode="$3"
+    shift 3
+    "$@" python3 - "$target" "$mode" 3< "$stage_tmp" <<'PY' 2>/dev/null
+import os, secrets, sys
+target, mode_s = sys.argv[1:3]
+if os.path.islink(target):
+    sys.exit(1)
+with os.fdopen(3, "rb") as f_in:
+    data = f_in.read()
+try:
+    mode = int(mode_s, 8)
+except ValueError:
+    mode = 0o640
+tmp = f"{target}.tunnelsats.tmp.{os.getpid()}.{secrets.token_hex(6)}"
+fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
+try:
+    with os.fdopen(fd, "wb") as f_out:
+        f_out.write(data)
+        f_out.flush()
+        os.fsync(f_out.fileno())
+    os.chmod(tmp, mode)
+    if os.path.islink(target):
+        raise OSError("Target became symlink")
+    os.replace(tmp, target)
+except Exception:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
 }
 
 # managed-mynode-lnd-pre: ExecStartPre=+ of the Lightning unit on the mynode profile.
@@ -7727,38 +7778,16 @@ ts_m_cmd_mynode_lnd_pre() {
         exit 1
     fi
     if [[ "$EUID" -eq 0 ]] && [[ -z "$TS_FS_ROOT" ]] && id -u bitcoin >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
-        if ! runuser -u bitcoin -g bitcoin -- python3 - "$lnd_conf" "$mode" 3< "$stage_tmp" <<'PY' 2>/dev/null
-import os, secrets, sys
-target, mode_s = sys.argv[1:3]
-if os.path.islink(target):
-    sys.exit(1)
-with os.fdopen(3, "rb") as f_in:
-    data = f_in.read()
-try:
-    mode = int(mode_s, 8)
-except ValueError:
-    mode = 0o640
-tmp = f"{target}.tunnelsats.tmp.{os.getpid()}.{secrets.token_hex(6)}"
-fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
-try:
-    with os.fdopen(fd, "wb") as f_out:
-        f_out.write(data)
-        f_out.flush()
-        os.fsync(f_out.fileno())
-    os.chmod(tmp, mode)
-    if os.path.islink(target):
-        raise OSError("Target became symlink")
-    os.replace(tmp, target)
-except Exception:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
-PY
-        then
+        if ! ts_m_mynode_atomic_write "$stage_tmp" "$lnd_conf" "$mode" runuser -u bitcoin -g bitcoin --; then
             rm -f "$stage_tmp" 2>/dev/null || true
             ts_m_log "managed-mynode-lnd-pre: failed to update /mnt/hdd/mynode/lnd/lnd.conf as bitcoin"
+            exit 1
+        fi
+        rm -f "$stage_tmp" 2>/dev/null || true
+    elif [[ "$EUID" -ne 0 || -n "$TS_FS_ROOT" ]] && command -v python3 >/dev/null 2>&1; then
+        if ! ts_m_mynode_atomic_write "$stage_tmp" "$lnd_conf" "$mode"; then
+            rm -f "$stage_tmp" 2>/dev/null || true
+            ts_m_log "managed-mynode-lnd-pre: failed to update /mnt/hdd/mynode/lnd/lnd.conf"
             exit 1
         fi
         rm -f "$stage_tmp" 2>/dev/null || true
@@ -8591,10 +8620,33 @@ ts_m_cln_config_includes() {
         }' "$1" 2>/dev/null
 }
 
-# Prints the TCP ports of the non-loopback Lightning listen addresses set in the node config of
-# unit $2 (implementation $1): LND/LIT listen, CLN addr and bind-addr. Nothing if none is set.
+# Parses a Lightning listen/addr/bind-addr value and prints its TCP port if non-loopback and valid
+# (1..65535); prints nothing for loopback or Tor proxy addresses.
+ts_parse_ln_listen_port() {
+    local val="$1" host="" port=""
+    if [[ "$val" =~ ^([0-9]{1,5})$ ]]; then
+        host=""
+        port="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^(.*):([0-9]{1,5})$ ]]; then
+        host="${BASH_REMATCH[1]}"
+        port="${BASH_REMATCH[2]}"
+    else
+        return 0
+    fi
+    host="${host#ws:}"
+    case "${host,,}" in
+        localhost|127.*|"[::1]"|::1|autotor:*|statictor:*) return 0 ;;
+    esac
+    if [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )); then
+        echo "$port"
+    fi
+    return 0
+}
+
+# Prints the TCP ports of the non-loopback Lightning listen addresses set in the node config and
+# ExecStart of unit $2 (implementation $1): LND/LIT listen, CLN addr and bind-addr.
 ts_m_node_config_listen_ports() {
-    local impl="$1" unit="$2" f entry key val host port
+    local impl="$1" unit="$2" f entry key val port i arg val_arg
     ts_m_node_config_files "$impl" "$unit"
     for f in "${TS_M_NC_FILES[@]}"; do
         while IFS= read -r entry; do
@@ -8605,18 +8657,129 @@ ts_m_node_config_listen_ports() {
                 lnd:listen|lit:listen|lit:lnd.listen|cln:addr|cln:bind-addr) ;;
                 *) continue ;;
             esac
-            if [[ ! "$val" =~ ^(.*):([0-9]{1,5})$ ]]; then
-                continue
-            fi
-            host="${BASH_REMATCH[1]}"
-            port="${BASH_REMATCH[2]}"
-            case "$host" in
-                localhost|127.*|"[::1]"|::1) continue ;;
-            esac
-            echo "$port"
+            port=$(ts_parse_ln_listen_port "$val")
+            [[ -n "$port" ]] && echo "$port"
         done < <(ts_m_config_settings "${TS_FS_ROOT}${f}")
     done
+    if ts_m_execstart_args "$unit" "${TS_OPT_PROFILE:-${TS_M_INV_PROFILE:-}}" 2>/dev/null; then
+        i=0
+        while [[ "$i" -lt ${#TS_M_EXEC_ARGV[@]} ]]; do
+            arg="${TS_M_EXEC_ARGV[$i]}"
+            val_arg=""
+            case "$impl:$arg" in
+                lnd:--listen=*|lit:--listen=*|lit:--lnd.listen=*|cln:--addr=*|cln:--bind-addr=*)
+                    val_arg="${arg#*=}"
+                    ;;
+                lnd:--listen|lit:--listen|lit:--lnd.listen|cln:--addr|cln:--bind-addr)
+                    if [[ $((i + 1)) -lt ${#TS_M_EXEC_ARGV[@]} ]]; then
+                        i=$((i + 1))
+                        val_arg="${TS_M_EXEC_ARGV[$i]}"
+                    fi
+                    ;;
+            esac
+            if [[ -n "$val_arg" ]]; then
+                port=$(ts_parse_ln_listen_port "$val_arg")
+                [[ -n "$port" ]] && echo "$port"
+            fi
+            i=$((i + 1))
+        done
+    fi
     return 0
+}
+
+# Builds the comma-separated P2P port exclusion list for managed chain in: starts with
+# TS_M_LN_P2P_PORTS (9735, 9736) and includes any additional non-loopback P2P ports configured
+# for impl $1 / unit $2 so direct peer traffic never receives TS_M_REPLY_MARK.
+ts_m_effective_p2p_ports() {
+    local impl="${1:-}" unit="${2:-}" out="$TS_M_LN_P2P_PORTS" p
+    local -A seen=([9735]=1 [9736]=1)
+    if [[ -n "$impl" ]] && [[ -n "$unit" ]]; then
+        while IFS= read -r p; do
+            if [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && (( p <= 65535 )) && [[ -z "${seen[$p]:-}" ]]; then
+                seen["$p"]=1
+                out="${out}, ${p}"
+            fi
+        done < <(ts_m_node_config_listen_ports "$impl" "$unit" 2>/dev/null)
+    fi
+    echo "$out"
+}
+
+# Verifies that Lightning listens on TS_M_LN_PORT (9735) and does not expose unsupported extra
+# non-loopback P2P ports outside 9735/9736 that could bypass tunnel forwarding.
+ts_m_check_ln_listen_ports() {
+    local impl="$1" unit="$2" ports="" port_ok=0 p
+    local -a extra_ports=()
+    local -A seen_extra=()
+    ports=$(ts_m_node_config_listen_ports "$impl" "$unit")
+    if [[ -z "$ports" ]]; then
+        return 0
+    fi
+    for p in $ports; do
+        if [[ "$p" == "$TS_M_LN_PORT" ]]; then
+            port_ok=1
+        elif [[ "$p" != "9736" ]] && [[ -z "${seen_extra[$p]:-}" ]]; then
+            seen_extra["$p"]=1
+            extra_ports+=("$p")
+        fi
+    done
+    if [[ "$port_ok" -eq 0 ]]; then
+        ts_fail 7 E_LN_PORT refused "Lightning listens on port(s) $(echo $ports); the TunnelSats server forwards to ${TS_M_LN_PORT}"
+    fi
+    if [[ ${#extra_ports[@]} -gt 0 ]]; then
+        ts_fail 7 E_LN_PORT refused "Lightning also listens on unsupported P2P port(s) ${extra_ports[*]}; remove them so direct peer connections cannot bypass the tunnel"
+    fi
+    return 0
+}
+
+# Collects non-loopback Lightning P2P listen ports from standard config paths under TS_FS_ROOT
+# and returns a comma-separated list starting with "9735, 9736" for legacy unmanaged inet %i in.
+ts_legacy_p2p_ports() {
+    local out="9735, 9736" f full entry key val port
+    local -A seen=([9735]=1 [9736]=1)
+    local -A visited=()
+    local -a candidates=()
+    if [[ -n "${node_user:-}" ]]; then
+        candidates+=(
+            "/home/${node_user}/.lnd/lnd.conf"
+            "/home/${node_user}/.lightning/config"
+            "/home/${node_user}/.lightning/bitcoin/config"
+        )
+    fi
+    candidates+=(
+        "/home/bitcoin/.lnd/lnd.conf"
+        "/home/lnd/.lnd/lnd.conf"
+        "/data/lnd/lnd.conf"
+        "/mnt/hdd/lnd/lnd.conf"
+        "/mnt/hdd/app-data/lnd/lnd.conf"
+        "/mnt/hdd/mynode/lnd/lnd.conf"
+        "/mnt/hdd/mynode/settings/lnd_custom.conf"
+        "/mnt/hdd/mynode/settings/lnd_extra_config.conf"
+        "/home/bitcoin/.lightning/config"
+        "/home/bitcoin/.lightning/bitcoin/config"
+        "/mnt/hdd/app-data/.lightning/config"
+        "/mnt/hdd/app-data/.lightning/bitcoin/config"
+    )
+    for f in "${candidates[@]}"; do
+        full="${TS_FS_ROOT}${f}"
+        [[ -n "${visited[$full]:-}" ]] && continue
+        visited["$full"]=1
+        [[ -f "$full" ]] && [[ -r "$full" ]] || continue
+        while IFS= read -r entry; do
+            entry="${entry#*|}"
+            key="${entry%%|*}"
+            val="${entry#*|}"
+            case "$key" in
+                listen|lnd.listen|addr|bind-addr) ;;
+                *) continue ;;
+            esac
+            port=$(ts_parse_ln_listen_port "$val")
+            if [[ -n "$port" ]] && [[ -z "${seen[$port]:-}" ]]; then
+                seen["$port"]=1
+                out="${out}, ${port}"
+            fi
+        done < <(ts_m_config_settings "$full")
+    done
+    echo "$out"
 }
 
 # ---------------------------------------------------------------------------
@@ -8872,17 +9035,7 @@ ts_m_install_preflight() {
             esac
         done < <(printf '%s\n' "$listing")
     done
-    ports=$(ts_m_node_config_listen_ports "$TS_M_IMPL" "$TS_M_UNIT")
-    if [[ -n "$ports" ]]; then
-        for p in $ports; do
-            if [[ "$p" == "$TS_M_LN_PORT" ]]; then
-                port_ok=1
-            fi
-        done
-        if [[ "$port_ok" -eq 0 ]]; then
-            ts_fail 7 E_LN_PORT refused "Lightning listens on port(s) $(echo $ports); the TunnelSats server forwards to ${TS_M_LN_PORT}"
-        fi
-    fi
+    ts_m_check_ln_listen_ports "$TS_M_IMPL" "$TS_M_UNIT"
     if [[ ! -f "$TS_SCRIPT_PATH" ]] || [[ ! -r "$TS_SCRIPT_PATH" ]]; then
         ts_fail 2 E_USAGE usage "Run tunnelsats.sh from a file (not through a pipe): managed mode installs a copy of it"
     fi
@@ -9629,17 +9782,7 @@ ts_m_adopt_preflight() {
             esac
         done < <(printf '%s\n' "$listing")
     done
-    ports=$(ts_m_node_config_listen_ports "$TS_M_IMPL" "$TS_M_UNIT")
-    if [[ -n "$ports" ]]; then
-        for p in $ports; do
-            if [[ "$p" == "$TS_M_LN_PORT" ]]; then
-                port_ok=1
-            fi
-        done
-        if [[ "$port_ok" -eq 0 ]]; then
-            ts_fail 7 E_LN_PORT refused "Lightning listens on port(s) $(echo $ports); the TunnelSats server forwards to ${TS_M_LN_PORT}"
-        fi
-    fi
+    ts_m_check_ln_listen_ports "$TS_M_IMPL" "$TS_M_UNIT"
     if [[ ! -f "$TS_SCRIPT_PATH" ]] || [[ ! -r "$TS_SCRIPT_PATH" ]]; then
         ts_fail 2 E_USAGE usage "Run tunnelsats.sh from a file (not through a pipe): managed mode installs a copy of it"
     fi
@@ -11021,14 +11164,15 @@ ts_v_check_attest() {
 }
 
 ts_v_check_nft() {
-    local live="" ref="" rsfile
+    local live="" ref="" rsfile p2p_ports=""
     live=$(ts_m_nft_live_listing) || live=""
     if [[ -z "$live" ]]; then
         ts_v_add nft_killswitch unsafe fail "table inet ${TS_M_NFT_TABLE} is missing"
         return 0
     fi
+    p2p_ports=$(ts_m_effective_p2p_ports "${TS_M_INV_IMPL:-}" "${TS_M_INV_UNIT:-}")
     rsfile=$(mktemp) || rsfile=""
-    if [[ -n "$rsfile" ]] && ts_m_render_ruleset > "$rsfile"; then
+    if [[ -n "$rsfile" ]] && ts_m_render_ruleset "" 1 "$p2p_ports" > "$rsfile"; then
         ref=$(ts_m_nft_reference_listing "$rsfile") || ref=""
     fi
     rm -f "$rsfile"

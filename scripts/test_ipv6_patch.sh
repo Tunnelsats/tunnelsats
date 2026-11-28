@@ -170,6 +170,20 @@ for platform in baremetal raspiblitz mynode; do
     rm -rf "$tmp_dir"
 done
 
+echo "Testing dynamic extra P2P port exclusion in legacy configure_wireguard..."
+tmp_dir=$(mktemp -d)
+mkdir -p "$tmp_dir/home/bitcoin/.lnd"
+printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=0.0.0.0:9737\nlisten=127.0.0.1:9739\n' > "$tmp_dir/home/bitcoin/.lnd/lnd.conf"
+run_configure_wireguard "0.0.0.0/0, ::/0" "0" "baremetal" "$tmp_dir"
+conf="$tmp_dir/tunnelsatsv2.conf"
+if grep -q 'add rule inet %i in iifname != lo iifname != %i ct state new tcp dport != { 9735, 9736, 9737 } ct mark set ct mark and 0x00ffffff or 0x4000000' "$conf" \
+    && ! grep -q '9739' "$conf"; then
+    pass "[legacy] configure_wireguard excludes extra non-loopback P2P port 9737 while ignoring loopback 9739"
+else
+    fail "[legacy] configure_wireguard did not exclude extra configured P2P port 9737 in inet %i in"
+fi
+rm -rf "$tmp_dir"
+
 echo "--------------------------------"
 echo "Passed: $pass_count"
 echo "Failed: $fail_count"
