@@ -1389,10 +1389,12 @@ assert_equals "TS-STUB-REST" "$(home_banner 6 2001:db8:1::2 2001:db8:1::1 10080)
 assert_equals "TS-STUB-REST" "$(home_banner 6 2001:db8:113::30 2001:db8:1::1 10080)" "S14: unmanaged IPv6 GUA remote client reaches REST port 10080 symmetrically"
 sleep 0.2
 reset_outside_counter
+assert_equals "" "$(home_banner 4 203.0.113.30 "$HOME_ADDR" 9735)" "S14: unmanaged direct inbound IPv4 P2P port 9735 is blocked"
+assert_equals "" "$(home_banner 4 203.0.113.30 "$HOME_ADDR" 9736)" "S14: unmanaged direct inbound IPv4 P2P port 9736 is blocked"
 assert_equals "" "$(home_banner 6 2001:db8:113::30 2001:db8:1::1 9735)" "S14: unmanaged direct inbound IPv6 P2P port 9735 is blocked"
 assert_equals "" "$(home_banner 6 2001:db8:113::30 2001:db8:1::1 9736)" "S14: unmanaged direct inbound IPv6 P2P port 9736 is blocked"
 assert_equals "" "$(stub_egress6)" "S14: unmanaged outbound IPv6 remains blocked after symmetric reply checks"
-assert_equals "0" "$(outside_count)" "S14: zero unmanaged IPv6 packets leaked over ts-home during negative checks"
+assert_equals "0" "$(outside_count)" "S14: zero unmanaged IPv4 or IPv6 packets leaked over ts-home during negative checks"
 # Simulate the documented fresh download-and-run flow (non-executable script inside a 0700 directory, no /usr/local/sbin/tunnelsats)
 mkdir -p -m 0700 "$WORK/fresh-dl"
 cp "$TS" "$WORK/fresh-dl/tunnelsats.sh"

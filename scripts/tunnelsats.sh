@@ -1623,7 +1623,27 @@ configure_wireguard() {
     local killswitchNonDocker=""
     local killswitchNonDocker6=""
     local legacy_p2p_ports=""
-    legacy_p2p_ports=$(ts_legacy_p2p_ports)
+    local legacy_reply_failclosed=0
+    ts_legacy_collect_p2p_ports
+    legacy_p2p_ports="$TS_LEGACY_P2P_PORTS"
+    if [[ -n "$TS_LEGACY_P2P_UNVERIFIED" ]]; then
+        legacy_reply_failclosed=1
+        print_warning "Could not verify all Lightning P2P listeners (${TS_LEGACY_P2P_UNVERIFIED}); disabling generic symmetric reply marking (fail-closed)."
+    fi
+    local legacy_rpc_ports="" rp
+    for rp in 8080 10009 10080; do
+        if [[ ", ${legacy_p2p_ports}, " != *", ${rp}, "* ]]; then
+            legacy_rpc_ports="${legacy_rpc_ports:+${legacy_rpc_ports}, }${rp}"
+        fi
+    done
+    local legacy_mangle_rpc_rule=""
+    if [[ -n "$legacy_rpc_ports" ]]; then
+        legacy_mangle_rpc_rule=" ; add rule ip %i mangle ct state established,related ct direction reply tcp sport { ${legacy_rpc_ports} } return"
+    fi
+    local legacy_in_reply_rule=""
+    if [[ "$legacy_reply_failclosed" -eq 0 ]]; then
+        legacy_in_reply_rule=" ; add rule inet %i in iifname != lo iifname != %i ct state new tcp dport != { $legacy_p2p_ports } ct mark set ct mark and 0x00ffffff or 0x4000000"
+    fi
     # Node uid for the guard's blackhole ip rule fallback (emergency block without nft)
     local failclosed_host_uid
     failclosed_host_uid=$(resolve_failclosed_host_uid)
@@ -1661,12 +1681,13 @@ PostUp = sysctl -w net.ipv4.conf.all.rp_filter=0
 PostUp = nft add table ip %i
 PostUp = nft \"add set ip %i lan4 { type ipv4_addr; flags interval; auto-merge; elements = { $lan4_elements }; }\"
 PostUp = nft add chain ip %i prerouting '{ type filter hook prerouting priority mangle -1; policy accept; }'; nft add rule ip %i prerouting ct mark and 0xff000000 == 0x1000000 meta mark set meta mark and 0x00ffffff or 0x1000000
-PostUp = nft \"add chain ip %i mangle { type route hook output priority mangle -1; policy accept; } ; add rule ip %i mangle ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return ; add rule ip %i mangle ct state established,related ct direction reply tcp sport { 8080, 10009, 10080 } return ; add rule ip %i mangle meta mark and 0xff000000 != 0x2000000 meta cgroup 1118498 meta mark set 0x1000000\"
+PostUp = nft \"add chain ip %i mangle { type route hook output priority mangle -1; policy accept; } ; add rule ip %i mangle ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return${legacy_mangle_rpc_rule} ; add rule ip %i mangle meta mark and 0xff000000 != 0x2000000 meta cgroup 1118498 meta mark set 0x1000000\"
 PostUp = nft \"add chain ip %i nat { type nat hook postrouting priority srcnat -1; policy accept; } ; insert rule ip %i nat fib daddr type != local ip daddr != @lan4 oifname != %i ct mark and 0xff000000 == 0x1000000 drop ; add rule ip %i nat oifname %i ct mark and 0xff000000 == 0x1000000 masquerade\"
 ${killswitchNonDocker}PostUp = nft \"add chain ip %i postroutingmangle { type filter hook postrouting priority mangle -1; policy accept; } ; add rule ip %i postroutingmangle meta mark and 0xff000000 == 0x1000000 ct mark set meta mark and 0x00ffffff xor 0x1000000\"
 PostUp = nft \"add chain ip %i input { type filter hook input priority filter -1; policy accept; } ; add rule ip %i input iifname %i ct state established,related counter accept ; add rule ip %i input iifname %i tcp dport != 9735 counter drop ; add rule ip %i input iifname %i udp dport != 9735 counter drop\"
 PostUp = nft add table inet %i
-PostUp = nft \"add chain inet %i in { type filter hook input priority filter - 1; policy accept; } ; add rule inet %i in iifname != lo iifname != %i ct state new tcp dport != { $legacy_p2p_ports } ct mark set ct mark and 0x00ffffff or 0x4000000\"
+PostUp = nft \"add set inet %i lan4 { type ipv4_addr; flags interval; auto-merge; elements = { $lan4_elements }; }\"
+PostUp = nft \"add chain inet %i in { type filter hook input priority filter - 1; policy accept; } ; add rule inet %i in iifname != lo iifname != %i ip saddr != @lan4 tcp dport { $legacy_p2p_ports } counter drop ; add rule inet %i in iifname != lo iifname != %i ip6 saddr != { ::1/128, fc00::/7, fe80::/10 } tcp dport { $legacy_p2p_ports } counter drop${legacy_in_reply_rule}\"
 PostUp = nft \"add chain inet %i out6 { type filter hook output priority filter - 1; policy accept; } ; add rule inet %i out6 ct state established,related ct direction reply ct mark and 0xff000000 == 0x4000000 return ; add rule inet %i out6 meta cgroup 1118498 ip6 daddr != { ::1/128, fc00::/7, fe80::/10 } counter drop${killswitchNonDocker6}\"
 PostUp = $route_guard release 10.9.9.0/25 $failclosed_host_uid
 
@@ -5778,21 +5799,28 @@ ts_m_inventory_present() {
 #         address are dropped (oifname is final only in postrouting); reply packets of inbound
 #         non-P2P connections marked in chain in return before the drop rules
 #   nat   marked packets that leave through the tunnel get the tunnel address as source
-#   in    the tunnel accepts replies and the Lightning port only; inbound non-loopback, non-tunnel
-#         non-P2P TCP connections to the slice get TS_M_REPLY_MARK for symmetric reply routing
+#   in    the tunnel accepts replies and the Lightning port only; direct non-LAN inbound TCP to
+#         P2P ports on non-loopback, non-tunnel interfaces is dropped before TCP generates a
+#         SYN-ACK; inbound non-loopback, non-tunnel non-P2P TCP connections to the slice get
+#         TS_M_REPLY_MARK for symmetric reply routing (omitted fail-closed when p2p_ports carries
+#         the failclosed: prefix)
 ts_m_render_ruleset() {
     local slice="${1:-$TS_M_SLICE}" level="${2:-1}" p2p_ports="${3:-$TS_M_LN_P2P_PORTS}"
     local iface="$TS_M_IFACE" mark="$TS_M_MARK" mask="$TS_M_MASK" keep="$TS_M_KEEP"
     local reply_mark="$TS_M_REPLY_MARK"
-    local sock setmark_ct setmark_pkt setreply_ct reply_bypass p
+    local sock setmark_ct setmark_pkt setreply_ct reply_bypass p reply_enabled=1 reply_in_rule=""
     if [[ ! "$slice" =~ ^[A-Za-z0-9_.@:-]+(/[A-Za-z0-9_.@:-]+)*$ ]] || [[ ! "$level" =~ ^[1-9]$ ]]; then
         return 1
+    fi
+    if [[ "$p2p_ports" == failclosed:* ]]; then
+        reply_enabled=0
+        p2p_ports="${p2p_ports#failclosed:}"
     fi
     if [[ ! "$p2p_ports" =~ ^[1-9][0-9]{0,4}(,[[:space:]]*[1-9][0-9]{0,4})*$ ]]; then
         return 1
     fi
     for p in ${p2p_ports//,/ }; do
-        if (( p < 1 || p > 65535 )); then
+        if (( 10#$p < 1 || 10#$p > 65535 )); then
             return 1
         fi
     done
@@ -5801,6 +5829,9 @@ ts_m_render_ruleset() {
     setmark_pkt="meta mark set meta mark and ${keep} or ${mark}"
     setreply_ct="ct mark set ct mark and ${keep} or ${reply_mark}"
     reply_bypass="ct state established,related ct direction reply ct mark and ${mask} == ${reply_mark} return"
+    if [[ "$reply_enabled" -eq 1 ]]; then
+        reply_in_rule=$'\n\t\tiifname != "lo" iifname != "'"${iface}"'" ct state new '"${sock}"' tcp dport != { '"${p2p_ports}"' } '"${setreply_ct}"
+    fi
     cat <<EOF
 add table inet ${TS_M_NFT_TABLE}
 delete table inet ${TS_M_NFT_TABLE}
@@ -5848,7 +5879,8 @@ table inet ${TS_M_NFT_TABLE} {
 		iifname "${iface}" ct state established,related accept
 		iifname "${iface}" tcp dport ${TS_M_LN_PORT} accept
 		iifname "${iface}" counter drop
-		iifname != "lo" iifname != "${iface}" ct state new ${sock} tcp dport != { ${p2p_ports} } ${setreply_ct}
+		iifname != "lo" iifname != "${iface}" ${sock} ip saddr != @lan4 tcp dport { ${p2p_ports} } counter drop
+		iifname != "lo" iifname != "${iface}" ${sock} ip6 saddr != @lan6 tcp dport { ${p2p_ports} } counter drop${reply_in_rule}
 	}
 }
 EOF
@@ -6445,7 +6477,7 @@ ts_m_killswitch_apply() {
     fi
     rsfile="${TS_FS_ROOT}${TS_M_RULESET_FILE}"
     local p2p_ports=""
-    p2p_ports=$(ts_m_effective_p2p_ports "$impl" "$unit")
+    p2p_ports=$(ts_m_effective_p2p_ports "$impl" "$unit" "$profile")
     if ! ts_m_render_ruleset "" 1 "$p2p_ports" > "$rsfile"; then
         TS_M_ERROR="cannot write ${TS_M_RULESET_FILE}"
         return 1
@@ -7270,7 +7302,7 @@ ts_m_cmd_verifier() {
         exit 1
     fi
     local p2p_ports=""
-    p2p_ports=$(ts_m_effective_p2p_ports "$TS_M_INV_IMPL" "$TS_M_INV_UNIT")
+    p2p_ports=$(ts_m_effective_p2p_ports "$TS_M_INV_IMPL" "$TS_M_INV_UNIT" "$TS_M_INV_PROFILE")
     if ts_m_ensure_run_dir && ts_m_render_ruleset "" 1 "$p2p_ports" > "${TS_FS_ROOT}${TS_M_RULESET_FILE}"; then
         ts_m_kernel_readback "${TS_FS_ROOT}${TS_M_RULESET_FILE}" "$TS_M_INV_BACKSTOP" "$TS_M_INV_UID"
         drift=("${TS_M_DRIFT[@]}")
@@ -8355,22 +8387,32 @@ ts_m_user_home() {
 # the unit's User. Sets TS_M_NC_FILES (files that exist and can be read) and TS_M_NC_REASON (why
 # nothing usable was found). Read-only.
 ts_m_node_config_files() {
-    local impl="$1" unit="$2" arg prev="" conf="" dir="" user home candidates=() f
+    local impl="$1" unit="$2" arg tok prev="" conf="" dir="" net="" user home candidates=() f
     TS_M_NC_FILES=()
     TS_M_NC_REASON=""
     while IFS= read -r arg; do
+        tok="$arg"
+        tok="${tok#\'}"
+        tok="${tok%\'}"
+        tok="${tok#\"}"
+        tok="${tok%\"}"
         case "$prev" in
-            --configfile|-C) conf="$arg" ;;
-            --conf) conf="$arg" ;;
-            --lnddir|--lightning-dir|--lit-dir) dir="$arg" ;;
+            --configfile|-C) conf="$tok" ;;
+            --conf) conf="$tok" ;;
+            --lnddir|--lightning-dir|--lit-dir) dir="$tok" ;;
+            --network) net="$tok" ;;
         esac
-        case "$arg" in
-            --configfile=*) conf="${arg#*=}" ;;
-            --conf=*) conf="${arg#*=}" ;;
-            --lnddir=*|--lightning-dir=*|--lit-dir=*) dir="${arg#*=}" ;;
+        case "$tok" in
+            --configfile=*) conf="${tok#*=}" ;;
+            --conf=*) conf="${tok#*=}" ;;
+            --lnddir=*|--lightning-dir=*|--lit-dir=*) dir="${tok#*=}" ;;
+            --network=*) net="${tok#*=}" ;;
         esac
-        prev="$arg"
+        prev="$tok"
     done < <(ts_m_unit_execstart_argv "$unit" || true)
+    conf="${conf#\'}"; conf="${conf%\'}"; conf="${conf#\"}"; conf="${conf%\"}"
+    dir="${dir#\'}"; dir="${dir%\'}"; dir="${dir#\"}"; dir="${dir%\"}"
+    net="${net#\'}"; net="${net%\'}"; net="${net#\"}"; net="${net%\"}"
     if [[ -z "$conf" ]] && [[ -z "$dir" ]]; then
         user=$(ts_m_unit_prop "$unit" User)
         if [[ -z "$user" ]] || ! home=$(ts_m_user_home "$user"); then
@@ -8388,7 +8430,12 @@ ts_m_node_config_files() {
     else
         case "$impl" in
             lnd) candidates=("${dir}/lnd.conf") ;;
-            cln) candidates=("${dir}/config" "${dir}/bitcoin/config") ;;
+            cln)
+                candidates=("${dir}/config" "${dir}/bitcoin/config")
+                if [[ -n "$net" ]] && [[ "$net" != "bitcoin" ]] && [[ "$net" != "mainnet" ]] && [[ "$net" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                    candidates+=("${dir}/${net}/config")
+                fi
+                ;;
             lit) candidates=("${dir}/lit.conf") ;;
         esac
     fi
@@ -8620,101 +8667,492 @@ ts_m_cln_config_includes() {
         }' "$1" 2>/dev/null
 }
 
-# Parses a Lightning listen/addr/bind-addr value and prints its TCP port if non-loopback and valid
-# (1..65535); prints nothing for loopback or Tor proxy addresses.
+# Prints active settings of config file $1 as "<line number>|<section>|<key>|<value>",
+# with section and key lowercased so LND/LIT INI sections like [watchtower] stay distinct from
+# [Application Options] and [lnd].
+ts_m_config_settings_sectioned() {
+    awk '
+        BEGIN { sec = "" }
+        { sub(/\r$/, "") }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            if (line == "" || line ~ /^[#;]/) next
+            if (line ~ /^\[[^]]*\][[:space:]]*$/) {
+                sec = tolower(line)
+                gsub(/^\[[[:space:]]*|[[:space:]]*\][[:space:]]*$/, "", sec)
+                next
+            }
+            key = line; val = ""
+            eq = index(line, "=")
+            if (eq > 0) { key = substr(line, 1, eq - 1); val = substr(line, eq + 1) }
+            sub(/[[:space:]]+$/, "", key); sub(/^[[:space:]]+/, "", val); sub(/[[:space:]]+$/, "", val)
+            print NR "|" sec "|" tolower(key) "|" val
+        }' "$1" 2>/dev/null
+}
+
+# Recursively expands CLN include directives starting from file paths passed as arguments (logical
+# paths without TS_FS_ROOT). Populates TS_M_CLN_EXPANDED_FILES with readable files and appends any
+# missing, unreadable, unresolvable, or overly nested include paths to TS_M_CLN_INCLUDE_ERR.
+ts_m_cln_expand_includes() {
+    TS_M_CLN_EXPANDED_FILES=()
+    TS_M_CLN_INCLUDE_ERR=""
+    local -a queue=()
+    local -a depths=()
+    local -A seen_path=()
+    local f cur depth full inc inc_path resolved dir dup existing_f
+    for f in "$@"; do
+        [[ -n "$f" ]] || continue
+        queue+=("$f")
+        depths+=(0)
+    done
+    local idx=0
+    while [[ "$idx" -lt ${#queue[@]} ]]; do
+        cur="${queue[$idx]}"
+        depth="${depths[$idx]}"
+        idx=$((idx + 1))
+        [[ -n "${seen_path[$cur]:-}" ]] && continue
+        seen_path["$cur"]=1
+        full="${TS_FS_ROOT}${cur}"
+        if [[ ! -f "$full" ]] || [[ ! -r "$full" ]]; then
+            if [[ "$depth" -gt 0 ]]; then
+                TS_M_CLN_INCLUDE_ERR="${TS_M_CLN_INCLUDE_ERR:+${TS_M_CLN_INCLUDE_ERR}; }CLN include ${cur} cannot be read"
+            fi
+            continue
+        fi
+        dup=0
+        for existing_f in "${TS_M_CLN_EXPANDED_FILES[@]}"; do
+            if [[ "$full" -ef "${TS_FS_ROOT}${existing_f}" ]]; then
+                dup=1
+                break
+            fi
+        done
+        if [[ "$dup" -eq 1 ]]; then
+            continue
+        fi
+        TS_M_CLN_EXPANDED_FILES+=("$cur")
+        while IFS= read -r inc; do
+            inc_path="${inc#*|}"
+            inc_path="${inc_path#"${inc_path%%[![:space:]]*}"}"
+            inc_path="${inc_path%"${inc_path##*[![:space:]]}"}"
+            inc_path="${inc_path%\'}"; inc_path="${inc_path#\'}"
+            inc_path="${inc_path%\"}"; inc_path="${inc_path#\"}"
+            if [[ -z "$inc_path" ]] || [[ "$inc_path" == *'$'* ]]; then
+                TS_M_CLN_INCLUDE_ERR="${TS_M_CLN_INCLUDE_ERR:+${TS_M_CLN_INCLUDE_ERR}; }CLN include ${inc_path:-empty} in ${cur} cannot be resolved"
+                continue
+            fi
+            if [[ "$depth" -ge 16 ]]; then
+                TS_M_CLN_INCLUDE_ERR="${TS_M_CLN_INCLUDE_ERR:+${TS_M_CLN_INCLUDE_ERR}; }CLN include nesting exceeds limit at ${inc_path}"
+                continue
+            fi
+            if [[ "$inc_path" == /* ]]; then
+                resolved="$inc_path"
+            else
+                dir="${cur%/*}"
+                [[ "$dir" == "$cur" ]] && dir=""
+                resolved="${dir}/${inc_path}"
+            fi
+            queue+=("$resolved")
+            depths+=($((depth + 1)))
+        done < <(ts_m_cln_config_includes "$full")
+    done
+    return 0
+}
+
+# Parses a Lightning listen/addr/bind-addr value and prints:
+#   - its TCP port (1..65535) when non-loopback and static,
+#   - nothing for loopback, Tor proxy/onion, unix socket, or disabled values,
+#   - "UNPARSEABLE" for non-loopback ephemeral (:0) or unrecognized syntax (fail-closed).
 ts_parse_ln_listen_port() {
-    local val="$1" host="" port=""
+    local val="$1" lower="" host="" port=""
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    # Strip trailing inline comment preceded by whitespace (listen addresses never contain spaces)
+    if [[ "$val" =~ ^([^[:space:]]+)[[:space:]]+[#\;] ]]; then
+        val="${BASH_REMATCH[1]}"
+    fi
+    if [[ "$val" =~ ^\"(.*)\"$ ]] || [[ "$val" =~ ^\'(.*)\'$ ]]; then
+        val="${BASH_REMATCH[1]}"
+    fi
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    lower="${val,,}"
+    case "$lower" in
+        ""|none|false|/*|autotor:*|statictor:*) return 0 ;;
+    esac
+    if [[ "$lower" =~ \.onion(:[0-9]{1,5})?$ ]]; then
+        return 0
+    fi
+    # Strip CLN websocket listener prefixes case-insensitively (ws: / wss:)
+    if [[ "$lower" == wss:* ]]; then
+        val="${val:4}"
+    elif [[ "$lower" == ws:* ]]; then
+        val="${val:3}"
+    fi
+    lower="${val,,}"
+    if [[ -z "$val" ]]; then
+        echo "UNPARSEABLE"
+        return 0
+    fi
     if [[ "$val" =~ ^([0-9]{1,5})$ ]]; then
         host=""
         port="${BASH_REMATCH[1]}"
-    elif [[ "$val" =~ ^(.*):([0-9]{1,5})$ ]]; then
+    elif [[ "$val" =~ ^:([0-9]{1,5})$ ]]; then
+        host=""
+        port="${BASH_REMATCH[1]}"
+    elif [[ "$val" =~ ^\[([^]]+)\]:([0-9]{1,5})$ ]]; then
+        host="[${BASH_REMATCH[1]}]"
+        port="${BASH_REMATCH[2]}"
+    elif [[ "$val" =~ ^\[([^]]+)\]$ ]]; then
+        host="[${BASH_REMATCH[1]}]"
+        port="$TS_M_LN_PORT"
+    elif [[ "$val" =~ ^([^:]+):([0-9]{1,5})$ ]]; then
         host="${BASH_REMATCH[1]}"
         port="${BASH_REMATCH[2]}"
+    elif [[ "$val" =~ ^[A-Za-z0-9._:*%-]+$ ]]; then
+        # Bare IPv4, bare IPv6 (e.g. :: or ::1), wildcard *, or hostname without :port defaults to 9735
+        host="$val"
+        port="$TS_M_LN_PORT"
     else
+        echo "UNPARSEABLE"
         return 0
     fi
-    host="${host#ws:}"
     case "${host,,}" in
-        localhost|127.*|"[::1]"|::1|autotor:*|statictor:*) return 0 ;;
+        localhost|127.*|"[::1]"|::1|"::ffff:127."*|"[:ffff:127."*|"\[::ffff:127."*|"[::ffff:127."*|autotor:*|statictor:*)
+            return 0
+            ;;
     esac
-    if [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )); then
+    if [[ "${host,,}" =~ \.onion$ ]]; then
+        return 0
+    fi
+    if [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )); then
         echo "$port"
+    else
+        echo "UNPARSEABLE"
     fi
     return 0
 }
 
-# Prints the TCP ports of the non-loopback Lightning listen addresses set in the node config and
-# ExecStart of unit $2 (implementation $1): LND/LIT listen, CLN addr and bind-addr.
-ts_m_node_config_listen_ports() {
-    local impl="$1" unit="$2" f entry key val port i arg val_arg
-    ts_m_node_config_files "$impl" "$unit"
-    for f in "${TS_M_NC_FILES[@]}"; do
-        while IFS= read -r entry; do
-            entry="${entry#*|}"
-            key="${entry%%|*}"
-            val="${entry#*|}"
-            case "$impl:$key" in
-                lnd:listen|lit:listen|lit:lnd.listen|cln:addr|cln:bind-addr) ;;
-                *) continue ;;
-            esac
-            port=$(ts_parse_ln_listen_port "$val")
-            [[ -n "$port" ]] && echo "$port"
-        done < <(ts_m_config_settings "${TS_FS_ROOT}${f}")
-    done
-    if ts_m_execstart_args "$unit" "${TS_OPT_PROFILE:-${TS_M_INV_PROFILE:-}}" 2>/dev/null; then
-        i=0
-        while [[ "$i" -lt ${#TS_M_EXEC_ARGV[@]} ]]; do
-            arg="${TS_M_EXEC_ARGV[$i]}"
-            val_arg=""
-            case "$impl:$arg" in
-                lnd:--listen=*|lit:--listen=*|lit:--lnd.listen=*|cln:--addr=*|cln:--bind-addr=*)
-                    val_arg="${arg#*=}"
-                    ;;
-                lnd:--listen|lit:--listen|lit:--lnd.listen|cln:--addr|cln:--bind-addr)
-                    if [[ $((i + 1)) -lt ${#TS_M_EXEC_ARGV[@]} ]]; then
-                        i=$((i + 1))
-                        val_arg="${TS_M_EXEC_ARGV[$i]}"
-                    fi
-                    ;;
-            esac
-            if [[ -n "$val_arg" ]]; then
-                port=$(ts_parse_ln_listen_port "$val_arg")
-                [[ -n "$port" ]] && echo "$port"
+# Extracts Lightning P2P listen ports from an argv list. $1 = impl (lnd|lit|cln|any),
+# remaining arguments = argv words. Prints one port or "UNPARSEABLE:<raw>" per matched flag.
+ts_m_extract_listen_ports_from_argv() {
+    local impl="$1"
+    shift
+    local -a argv=("$@")
+    local i=0 n="${#argv[@]}" raw_arg arg lower val_arg parsed
+    while [[ "$i" -lt "$n" ]]; do
+        raw_arg="${argv[$i]}"
+        arg="$raw_arg"
+        arg="${arg#\'}"; arg="${arg%\'}"; arg="${arg#\"}"; arg="${arg%\"}"
+        lower="${arg,,}"
+        val_arg=""
+        case "${impl}:${lower}" in
+            lnd:--listen=*|lit:--listen=*|lit:--lnd.listen=*|cln:--addr=*|cln:--bind-addr=*|any:--listen=*|any:--lnd.listen=*|any:--addr=*|any:--bind-addr=*)
+                val_arg="${arg#*=}"
+                ;;
+            lnd:--listen|lit:--listen|lit:--lnd.listen|cln:--addr|cln:--bind-addr|any:--listen|any:--lnd.listen|any:--addr|any:--bind-addr)
+                if [[ $((i + 1)) -lt "$n" ]]; then
+                    i=$((i + 1))
+                    val_arg="${argv[$i]}"
+                else
+                    echo "UNPARSEABLE:${arg}"
+                fi
+                ;;
+        esac
+        if [[ -n "$val_arg" ]]; then
+            val_arg="${val_arg#\'}"; val_arg="${val_arg%\'}"; val_arg="${val_arg#\"}"; val_arg="${val_arg%\"}"
+            parsed=$(ts_parse_ln_listen_port "$val_arg")
+            if [[ "$parsed" == "UNPARSEABLE" ]]; then
+                echo "UNPARSEABLE:${arg}=${val_arg}"
+            elif [[ -n "$parsed" ]]; then
+                echo "$parsed"
             fi
-            i=$((i + 1))
+        fi
+        i=$((i + 1))
+    done
+    return 0
+}
+
+# Reads the live NUL-separated /proc/<MainPID>/cmdline of systemd unit $1 into TS_M_LIVE_ARGV.
+# Succeeds only when the unit has a running MainPID whose cmdline is readable.
+ts_m_unit_live_cmdline_argv() {
+    local unit="$1" pid="" cmdfile="" word=""
+    TS_M_LIVE_ARGV=()
+    pid=$(ts_m_unit_prop "$unit" MainPID)
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    cmdfile="${TS_FS_ROOT}/proc/${pid}/cmdline"
+    [[ -f "$cmdfile" ]] && [[ -r "$cmdfile" ]] || return 1
+    while IFS= read -r -d '' word || [[ -n "$word" ]]; do
+        TS_M_LIVE_ARGV+=("$word")
+    done < "$cmdfile"
+    [[ ${#TS_M_LIVE_ARGV[@]} -gt 0 ]]
+}
+
+# Scans a single Lightning config file $2 (logical path without TS_FS_ROOT) for implementation $1
+# (lnd|lit|cln), appending unique ports to TS_M_LP_PORTS and any unparseable clearnet listen
+# addresses to TS_M_LP_UNVERIFIED. For lit, also records any referenced lnd.configfile / lnd.lnddir
+# path into TS_M_LP_EXTRA_LND_FILES.
+ts_m_scan_config_file_listen_ports() {
+    local impl="$1" f="$2" full="${TS_FS_ROOT}${2}" entry sec key val parsed
+    [[ -f "$full" ]] && [[ -r "$full" ]] || return 0
+    while IFS= read -r entry; do
+        entry="${entry#*|}"
+        sec="${entry%%|*}"
+        entry="${entry#*|}"
+        key="${entry%%|*}"
+        val="${entry#*|}"
+        if [[ "$impl" == "lit" ]]; then
+            if [[ "$key" == "lnd.configfile" ]] && [[ -n "$val" ]]; then
+                TS_M_LP_EXTRA_LND_FILES+=("$val")
+                continue
+            elif [[ "$key" == "lnd.lnddir" ]] && [[ -n "$val" ]]; then
+                TS_M_LP_EXTRA_LND_FILES+=("${val%/}/lnd.conf")
+                continue
+            fi
+        fi
+        case "$impl:$key" in
+            lnd:listen)
+                [[ -z "$sec" || "$sec" == "application options" ]] || continue
+                ;;
+            lit:lnd.listen|lit:listen)
+                [[ -z "$sec" || "$sec" == "application options" || "$sec" == "lnd" ]] || continue
+                ;;
+            cln:addr|cln:bind-addr)
+                ;;
+            *) continue ;;
+        esac
+        parsed=$(ts_parse_ln_listen_port "$val")
+        if [[ "$parsed" == "UNPARSEABLE" ]]; then
+            TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }unparseable or dynamic P2P listen address (${key}=${val}) in ${f}"
+        elif [[ -n "$parsed" ]] && [[ -z "${TS_M_LP_SEEN[$parsed]:-}" ]]; then
+            TS_M_LP_SEEN["$parsed"]=1
+            TS_M_LP_PORTS+=("$parsed")
+        fi
+    done < <(ts_m_config_settings_sectioned "$full")
+    return 0
+}
+
+# Collects all non-loopback Lightning P2P listen ports for implementation $1 / unit $2
+# (optional profile $3) across config files, CLN includes, LIT lnd.configfile/lnd.lnddir
+# references, systemd ExecStart, RaspiBlitz guard env files, and live /proc/<MainPID>/cmdline.
+# Populates TS_M_LP_PORTS (array) and TS_M_LP_UNVERIFIED (non-empty when any source could not be
+# verified reliably, so callers can fail closed).
+ts_m_collect_ln_listen_ports() {
+    local impl="$1" unit="$2" profile="${3:-${TS_OPT_PROFILE:-${TS_M_INV_PROFILE:-}}}"
+    if [[ -z "$profile" ]] && [[ -d "${TS_FS_ROOT}/home/admin/config.scripts" ]]; then
+        profile="raspiblitz"
+    fi
+    local f extra_f parsed exec_prop="" env_content="" env_flags=""
+    local -a scan_files=()
+    local -a extra_live_files=()
+    local -A scanned_real=()
+    TS_M_LP_PORTS=()
+    TS_M_LP_UNVERIFIED=""
+    TS_M_LP_EXTRA_LND_FILES=()
+    declare -gA TS_M_LP_SEEN=()
+
+    ts_m_node_config_files "$impl" "$unit"
+    if [[ "$TS_M_NC_REASON" == *"cannot be read"* ]] || [[ "$TS_M_NC_REASON" == *"cannot be resolved"* ]]; then
+        TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${TS_M_NC_REASON}"
+    fi
+    scan_files=("${TS_M_NC_FILES[@]}")
+
+    # Also harvest config paths from live /proc/<MainPID>/cmdline if the daemon is running
+    if ts_m_unit_live_cmdline_argv "$unit"; then
+        local arg prev="" conf="" dir="" net="" tok
+        for arg in "${TS_M_LIVE_ARGV[@]}"; do
+            tok="${arg#\'}"; tok="${tok%\'}"; tok="${tok#\"}"; tok="${tok%\"}"
+            case "$prev" in
+                --configfile|-C|--conf) conf="$tok" ;;
+                --lnddir|--lightning-dir|--lit-dir) dir="$tok" ;;
+                --network) net="$tok" ;;
+            esac
+            case "$tok" in
+                --configfile=*|--conf=*) conf="${tok#*=}" ;;
+                --lnddir=*|--lightning-dir=*|--lit-dir=*) dir="${tok#*=}" ;;
+                --network=*) net="${tok#*=}" ;;
+            esac
+            prev="$tok"
+        done
+        if [[ -n "$conf" ]]; then
+            extra_live_files+=("$conf")
+        elif [[ -n "$dir" ]]; then
+            case "$impl" in
+                lnd) extra_live_files+=("${dir}/lnd.conf") ;;
+                cln)
+                    extra_live_files+=("${dir}/config" "${dir}/bitcoin/config")
+                    [[ -n "$net" ]] && [[ "$net" != "bitcoin" ]] && [[ "$net" != "mainnet" ]] && [[ "$net" =~ ^[A-Za-z0-9._-]+$ ]] && extra_live_files+=("${dir}/${net}/config")
+                    ;;
+                lit) extra_live_files+=("${dir}/lit.conf") ;;
+            esac
+        fi
+        for extra_f in "${extra_live_files[@]}"; do
+            if [[ "$extra_f" == /* ]]; then
+                if [[ -f "${TS_FS_ROOT}${extra_f}" ]] && [[ -r "${TS_FS_ROOT}${extra_f}" ]]; then
+                    scan_files+=("$extra_f")
+                elif [[ -e "${TS_FS_ROOT}${extra_f}" ]]; then
+                    TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${extra_f} cannot be read"
+                fi
+            fi
         done
     fi
+
+    if [[ "$impl" == "cln" ]] && [[ ${#scan_files[@]} -gt 0 ]]; then
+        ts_m_cln_expand_includes "${scan_files[@]}"
+        scan_files=("${TS_M_CLN_EXPANDED_FILES[@]}")
+        if [[ -n "$TS_M_CLN_INCLUDE_ERR" ]]; then
+            TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${TS_M_CLN_INCLUDE_ERR}"
+        fi
+    fi
+
+    for f in "${scan_files[@]}"; do
+        [[ -n "${scanned_real[$f]:-}" ]] && continue
+        scanned_real["$f"]=1
+        ts_m_scan_config_file_listen_ports "$impl" "$f"
+    done
+
+    if [[ "$impl" == "lit" ]] && [[ ${#TS_M_LP_EXTRA_LND_FILES[@]} -gt 0 ]]; then
+        for extra_f in "${TS_M_LP_EXTRA_LND_FILES[@]}"; do
+            extra_f="${extra_f#\'}"; extra_f="${extra_f%\'}"; extra_f="${extra_f#\"}"; extra_f="${extra_f%\"}"
+            if [[ "$extra_f" != /* ]] || [[ "$extra_f" == *'$'* ]]; then
+                TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }LIT lnd config path ${extra_f} cannot be resolved"
+            elif [[ -f "${TS_FS_ROOT}${extra_f}" ]] && [[ -r "${TS_FS_ROOT}${extra_f}" ]]; then
+                ts_m_scan_config_file_listen_ports "lnd" "$extra_f"
+            elif [[ -e "${TS_FS_ROOT}${extra_f}" ]]; then
+                TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${extra_f} cannot be read"
+            fi
+        done
+    fi
+
+    # Inspect systemd ExecStart flags (and RaspiBlitz guard env file when active)
+    exec_prop=$(ts_m_unit_prop "$unit" ExecStart)
+    if [[ -n "$exec_prop" ]]; then
+        if ts_m_execstart_args "$unit" "$profile" 2>/dev/null; then
+            while IFS= read -r parsed; do
+                if [[ "$parsed" == UNPARSEABLE:* ]]; then
+                    TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }unparseable or dynamic P2P listen flag (${parsed#UNPARSEABLE:}) in ${unit}"
+                elif [[ -n "$parsed" ]] && [[ -z "${TS_M_LP_SEEN[$parsed]:-}" ]]; then
+                    TS_M_LP_SEEN["$parsed"]=1
+                    TS_M_LP_PORTS+=("$parsed")
+                fi
+            done < <(ts_m_extract_listen_ports_from_argv "$impl" "${TS_M_EXEC_ARGV[@]}")
+        else
+            # Handle verified RaspiBlitz guard units whose env file currently holds active TunnelSats flags
+            local rb_verified=0
+            if [[ "$profile" == "raspiblitz" ]] && ts_m_raspiblitz_guard_ctx "$unit" && \
+                ts_m_execstart_tokens "$unit" && ts_m_raspiblitz_guard_argv "$unit"; then
+                ts_m_raspiblitz_cln_argv || true
+                if [[ "${TS_M_EXEC_ARGV[*]}" != *'$'* ]]; then
+                    local rb_state
+                    rb_state=$(ts_m_raspiblitz_env_state "${TS_FS_ROOT}${TS_M_RB_ENVFILE}" "$TS_M_RB_VAR")
+                    if [[ "$rb_state" == "flags" || "$rb_state" == "empty" || "$rb_state" == "absent" ]]; then
+                        rb_verified=1
+                        while IFS= read -r parsed; do
+                            if [[ "$parsed" == UNPARSEABLE:* ]]; then
+                                TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }unparseable or dynamic P2P listen flag (${parsed#UNPARSEABLE:}) in ${unit}"
+                            elif [[ -n "$parsed" ]] && [[ -z "${TS_M_LP_SEEN[$parsed]:-}" ]]; then
+                                TS_M_LP_SEEN["$parsed"]=1
+                                TS_M_LP_PORTS+=("$parsed")
+                            fi
+                        done < <(ts_m_extract_listen_ports_from_argv "$impl" "${TS_M_EXEC_ARGV[@]}")
+                        if [[ "$rb_state" == "flags" ]]; then
+                            env_content=$(cat "${TS_FS_ROOT}${TS_M_RB_ENVFILE}" 2>/dev/null || true)
+                            env_flags="${env_content#"${TS_M_RB_VAR}="}"
+                            local -a rb_flag_words=()
+                            read -r -a rb_flag_words <<< "$env_flags"
+                            while IFS= read -r parsed; do
+                                if [[ "$parsed" == UNPARSEABLE:* ]]; then
+                                    TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }unparseable or dynamic P2P listen flag (${parsed#UNPARSEABLE:}) in ${TS_M_RB_ENVFILE}"
+                                elif [[ -n "$parsed" ]] && [[ -z "${TS_M_LP_SEEN[$parsed]:-}" ]]; then
+                                    TS_M_LP_SEEN["$parsed"]=1
+                                    TS_M_LP_PORTS+=("$parsed")
+                                fi
+                            done < <(ts_m_extract_listen_ports_from_argv "$impl" "${rb_flag_words[@]}")
+                        fi
+                    fi
+                fi
+            fi
+            if [[ "$rb_verified" -eq 0 ]]; then
+                # Still extract any visible listen flags defensively from raw ExecStart tokens
+                if ts_m_execstart_tokens "$unit"; then
+                    while IFS= read -r parsed; do
+                        if [[ "$parsed" == UNPARSEABLE:* ]]; then
+                            TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }unparseable or dynamic P2P listen flag (${parsed#UNPARSEABLE:}) in ${unit}"
+                        elif [[ -n "$parsed" ]] && [[ -z "${TS_M_LP_SEEN[$parsed]:-}" ]]; then
+                            TS_M_LP_SEEN["$parsed"]=1
+                            TS_M_LP_PORTS+=("$parsed")
+                        fi
+                    done < <(ts_m_extract_listen_ports_from_argv "$impl" "${TS_M_EXEC_ARGV[@]}")
+                fi
+                TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${TS_M_EXEC_REASON:-the command line (ExecStart) of ${unit} cannot be verified}"
+            fi
+        fi
+    fi
+
+    # Defense in depth: also inspect live /proc/<MainPID>/cmdline flags if the process is running
+    if [[ ${#TS_M_LIVE_ARGV[@]} -gt 0 ]]; then
+        while IFS= read -r parsed; do
+            if [[ "$parsed" == UNPARSEABLE:* ]]; then
+                TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }unparseable or dynamic P2P listen flag (${parsed#UNPARSEABLE:}) in running ${unit}"
+            elif [[ -n "$parsed" ]] && [[ -z "${TS_M_LP_SEEN[$parsed]:-}" ]]; then
+                TS_M_LP_SEEN["$parsed"]=1
+                TS_M_LP_PORTS+=("$parsed")
+            fi
+        done < <(ts_m_extract_listen_ports_from_argv "$impl" "${TS_M_LIVE_ARGV[@]}")
+    fi
+    return 0
+}
+
+# Prints the TCP ports of the non-loopback Lightning listen addresses set in the node config,
+# CLN includes, ExecStart, and running cmdline of unit $2 (implementation $1).
+ts_m_node_config_listen_ports() {
+    local impl="$1" unit="$2" profile="${3:-${TS_OPT_PROFILE:-${TS_M_INV_PROFILE:-}}}" p
+    ts_m_collect_ln_listen_ports "$impl" "$unit" "$profile"
+    for p in "${TS_M_LP_PORTS[@]}"; do
+        echo "$p"
+    done
     return 0
 }
 
 # Builds the comma-separated P2P port exclusion list for managed chain in: starts with
 # TS_M_LN_P2P_PORTS (9735, 9736) and includes any additional non-loopback P2P ports configured
-# for impl $1 / unit $2 so direct peer traffic never receives TS_M_REPLY_MARK.
+# for impl $1 / unit $2 (optional profile $3) so direct peer traffic never receives TS_M_REPLY_MARK.
+# Prefixes the list with "failclosed:" if any P2P listener source could not be verified reliably.
 ts_m_effective_p2p_ports() {
-    local impl="${1:-}" unit="${2:-}" out="$TS_M_LN_P2P_PORTS" p
+    local impl="${1:-}" unit="${2:-}" profile="${3:-${TS_OPT_PROFILE:-${TS_M_INV_PROFILE:-}}}"
+    local out="$TS_M_LN_P2P_PORTS" p
     local -A seen=([9735]=1 [9736]=1)
     if [[ -n "$impl" ]] && [[ -n "$unit" ]]; then
-        while IFS= read -r p; do
-            if [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && (( p <= 65535 )) && [[ -z "${seen[$p]:-}" ]]; then
+        ts_m_collect_ln_listen_ports "$impl" "$unit" "$profile"
+        for p in "${TS_M_LP_PORTS[@]}"; do
+            if [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$p <= 65535 )) && [[ -z "${seen[$p]:-}" ]]; then
                 seen["$p"]=1
                 out="${out}, ${p}"
             fi
-        done < <(ts_m_node_config_listen_ports "$impl" "$unit" 2>/dev/null)
+        done
+        if [[ -n "$TS_M_LP_UNVERIFIED" ]]; then
+            echo "failclosed:${out}"
+            return 0
+        fi
     fi
     echo "$out"
 }
 
-# Verifies that Lightning listens on TS_M_LN_PORT (9735) and does not expose unsupported extra
-# non-loopback P2P ports outside 9735/9736 that could bypass tunnel forwarding.
+# Verifies that Lightning listens on TS_M_LN_PORT (9735), has no unverifiable P2P listener
+# sources (e.g. unreadable CLN includes, dynamic :0 ports, opaque wrapper ExecStart), and does not
+# expose unsupported extra non-loopback P2P ports outside 9735/9736 that could bypass the tunnel.
 ts_m_check_ln_listen_ports() {
-    local impl="$1" unit="$2" ports="" port_ok=0 p
+    local impl="$1" unit="$2" profile="${3:-${TS_OPT_PROFILE:-${TS_M_INV_PROFILE:-}}}" port_ok=0 p
     local -a extra_ports=()
     local -A seen_extra=()
-    ports=$(ts_m_node_config_listen_ports "$impl" "$unit")
-    if [[ -z "$ports" ]]; then
+    ts_m_collect_ln_listen_ports "$impl" "$unit" "$profile"
+    if [[ -n "$TS_M_LP_UNVERIFIED" ]]; then
+        ts_fail 7 E_LN_PORT refused "Cannot verify all Lightning P2P listeners (${TS_M_LP_UNVERIFIED}); resolve this so direct peer connections cannot bypass the tunnel"
+    fi
+    if [[ ${#TS_M_LP_PORTS[@]} -eq 0 ]]; then
         return 0
     fi
-    for p in $ports; do
+    for p in "${TS_M_LP_PORTS[@]}"; do
         if [[ "$p" == "$TS_M_LN_PORT" ]]; then
             port_ok=1
         elif [[ "$p" != "9736" ]] && [[ -z "${seen_extra[$p]:-}" ]]; then
@@ -8723,7 +9161,7 @@ ts_m_check_ln_listen_ports() {
         fi
     done
     if [[ "$port_ok" -eq 0 ]]; then
-        ts_fail 7 E_LN_PORT refused "Lightning listens on port(s) $(echo $ports); the TunnelSats server forwards to ${TS_M_LN_PORT}"
+        ts_fail 7 E_LN_PORT refused "Lightning listens on port(s) ${TS_M_LP_PORTS[*]}; the TunnelSats server forwards to ${TS_M_LN_PORT}"
     fi
     if [[ ${#extra_ports[@]} -gt 0 ]]; then
         ts_fail 7 E_LN_PORT refused "Lightning also listens on unsupported P2P port(s) ${extra_ports[*]}; remove them so direct peer connections cannot bypass the tunnel"
@@ -8731,21 +9169,56 @@ ts_m_check_ln_listen_ports() {
     return 0
 }
 
-# Collects non-loopback Lightning P2P listen ports from standard config paths under TS_FS_ROOT
-# and returns a comma-separated list starting with "9735, 9736" for legacy unmanaged inet %i in.
-ts_legacy_p2p_ports() {
-    local out="9735, 9736" f full entry key val port
+# Collects all non-loopback Lightning P2P listen ports for legacy unmanaged mode across installed
+# Lightning systemd units (config files, ExecStart, CLN includes, live cmdline) and standard config
+# paths under TS_FS_ROOT. Sets TS_LEGACY_P2P_PORTS ("9735, 9736[, ...]") and
+# TS_LEGACY_P2P_UNVERIFIED (non-empty when any source could not be verified reliably).
+ts_legacy_collect_p2p_ports() {
+    local out="9735, 9736" f full p u impl legacy_profile=""
     local -A seen=([9735]=1 [9736]=1)
     local -A visited=()
-    local -a candidates=()
-    if [[ -n "${node_user:-}" ]]; then
-        candidates+=(
-            "/home/${node_user}/.lnd/lnd.conf"
-            "/home/${node_user}/.lightning/config"
-            "/home/${node_user}/.lightning/bitcoin/config"
-        )
+    local -a lnd_candidates=()
+    local -a cln_candidates=()
+    local -a lit_candidates=()
+    TS_LEGACY_P2P_PORTS="$out"
+    TS_LEGACY_P2P_UNVERIFIED=""
+
+    if [[ "$PLATFORM" == "raspiblitz" ]] || [[ -d "${TS_FS_ROOT}/home/admin/config.scripts" ]]; then
+        legacy_profile="raspiblitz"
     fi
-    candidates+=(
+
+    # Inspect installed Lightning systemd units (real host, or stubbed SYSTEMCTL_BIN in tests)
+    if [[ -z "$TS_FS_ROOT" ]] || [[ "$SYSTEMCTL_BIN" != "systemctl" ]]; then
+        local -a unit_specs=(
+            "lnd:lnd.service" "lnd:tlnd.service" "lnd:slnd.service"
+            "cln:lightningd.service" "cln:tlightningd.service" "cln:slightningd.service"
+            "lit:litd.service" "lit:lit.service"
+        )
+        local spec
+        for spec in "${unit_specs[@]}"; do
+            impl="${spec%%:*}"
+            u="${spec#*:}"
+            if [[ "$(ts_m_unit_prop "$u" LoadState)" == "loaded" ]]; then
+                ts_m_collect_ln_listen_ports "$impl" "$u" "$legacy_profile"
+                for p in "${TS_M_LP_PORTS[@]}"; do
+                    if [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$p <= 65535 )) && [[ -z "${seen[$p]:-}" ]]; then
+                        seen["$p"]=1
+                        out="${out}, ${p}"
+                    fi
+                done
+                if [[ -n "$TS_M_LP_UNVERIFIED" ]]; then
+                    TS_LEGACY_P2P_UNVERIFIED="${TS_LEGACY_P2P_UNVERIFIED:+${TS_LEGACY_P2P_UNVERIFIED}; }${TS_M_LP_UNVERIFIED}"
+                fi
+            fi
+        done
+    fi
+
+    if [[ -n "${node_user:-}" ]]; then
+        lnd_candidates+=("/home/${node_user}/.lnd/lnd.conf")
+        cln_candidates+=("/home/${node_user}/.lightning/config" "/home/${node_user}/.lightning/bitcoin/config")
+        lit_candidates+=("/home/${node_user}/.lit/lit.conf")
+    fi
+    lnd_candidates+=(
         "/home/bitcoin/.lnd/lnd.conf"
         "/home/lnd/.lnd/lnd.conf"
         "/data/lnd/lnd.conf"
@@ -8754,32 +9227,102 @@ ts_legacy_p2p_ports() {
         "/mnt/hdd/mynode/lnd/lnd.conf"
         "/mnt/hdd/mynode/settings/lnd_custom.conf"
         "/mnt/hdd/mynode/settings/lnd_extra_config.conf"
+    )
+    cln_candidates+=(
         "/home/bitcoin/.lightning/config"
         "/home/bitcoin/.lightning/bitcoin/config"
         "/mnt/hdd/app-data/.lightning/config"
         "/mnt/hdd/app-data/.lightning/bitcoin/config"
     )
-    for f in "${candidates[@]}"; do
+    lit_candidates+=(
+        "/home/bitcoin/.lit/lit.conf"
+        "/mnt/hdd/app-data/.lit/lit.conf"
+        "/mnt/hdd/mynode/lit/lit.conf"
+    )
+
+    TS_M_LP_PORTS=()
+    TS_M_LP_UNVERIFIED=""
+    TS_M_LP_EXTRA_LND_FILES=()
+    declare -gA TS_M_LP_SEEN=()
+
+    for f in "${lnd_candidates[@]}"; do
         full="${TS_FS_ROOT}${f}"
         [[ -n "${visited[$full]:-}" ]] && continue
         visited["$full"]=1
-        [[ -f "$full" ]] && [[ -r "$full" ]] || continue
-        while IFS= read -r entry; do
-            entry="${entry#*|}"
-            key="${entry%%|*}"
-            val="${entry#*|}"
-            case "$key" in
-                listen|lnd.listen|addr|bind-addr) ;;
-                *) continue ;;
-            esac
-            port=$(ts_parse_ln_listen_port "$val")
-            if [[ -n "$port" ]] && [[ -z "${seen[$port]:-}" ]]; then
-                seen["$port"]=1
-                out="${out}, ${port}"
-            fi
-        done < <(ts_m_config_settings "$full")
+        if [[ -f "$full" ]] && [[ -r "$full" ]]; then
+            ts_m_scan_config_file_listen_ports "lnd" "$f"
+        elif [[ -e "$full" ]]; then
+            TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${f} cannot be read"
+        fi
     done
-    echo "$out"
+
+    local -a cln_existing=()
+    for f in "${cln_candidates[@]}"; do
+        full="${TS_FS_ROOT}${f}"
+        [[ -n "${visited[$full]:-}" ]] && continue
+        visited["$full"]=1
+        if [[ -f "$full" ]] && [[ -r "$full" ]]; then
+            cln_existing+=("$f")
+        elif [[ -e "$full" ]]; then
+            TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${f} cannot be read"
+        fi
+    done
+    if [[ ${#cln_existing[@]} -gt 0 ]]; then
+        ts_m_cln_expand_includes "${cln_existing[@]}"
+        if [[ -n "$TS_M_CLN_INCLUDE_ERR" ]]; then
+            TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${TS_M_CLN_INCLUDE_ERR}"
+        fi
+        for f in "${TS_M_CLN_EXPANDED_FILES[@]}"; do
+            ts_m_scan_config_file_listen_ports "cln" "$f"
+        done
+    fi
+
+    for f in "${lit_candidates[@]}"; do
+        full="${TS_FS_ROOT}${f}"
+        [[ -n "${visited[$full]:-}" ]] && continue
+        visited["$full"]=1
+        if [[ -f "$full" ]] && [[ -r "$full" ]]; then
+            ts_m_scan_config_file_listen_ports "lit" "$f"
+        elif [[ -e "$full" ]]; then
+            TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${f} cannot be read"
+        fi
+    done
+    for f in "${TS_M_LP_EXTRA_LND_FILES[@]}"; do
+        f="${f#\'}"; f="${f%\'}"; f="${f#\"}"; f="${f%\"}"
+        if [[ "$f" != /* ]] || [[ "$f" == *'$'* ]]; then
+            TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }LIT lnd config path ${f} cannot be resolved"
+        else
+            full="${TS_FS_ROOT}${f}"
+            if [[ -f "$full" ]] && [[ -r "$full" ]]; then
+                ts_m_scan_config_file_listen_ports "lnd" "$f"
+            elif [[ -e "$full" ]]; then
+                TS_M_LP_UNVERIFIED="${TS_M_LP_UNVERIFIED:+${TS_M_LP_UNVERIFIED}; }${f} cannot be read"
+            fi
+        fi
+    done
+
+    for p in "${TS_M_LP_PORTS[@]}"; do
+        if [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$p <= 65535 )) && [[ -z "${seen[$p]:-}" ]]; then
+            seen["$p"]=1
+            out="${out}, ${p}"
+        fi
+    done
+    if [[ -n "$TS_M_LP_UNVERIFIED" ]]; then
+        TS_LEGACY_P2P_UNVERIFIED="${TS_LEGACY_P2P_UNVERIFIED:+${TS_LEGACY_P2P_UNVERIFIED}; }${TS_M_LP_UNVERIFIED}"
+    fi
+    TS_LEGACY_P2P_PORTS="$out"
+    return 0
+}
+
+# Prints the legacy P2P port exclusion list starting with "9735, 9736", prefixed with "failclosed:"
+# if any P2P listener source could not be verified reliably.
+ts_legacy_p2p_ports() {
+    ts_legacy_collect_p2p_ports
+    if [[ -n "$TS_LEGACY_P2P_UNVERIFIED" ]]; then
+        echo "failclosed:${TS_LEGACY_P2P_PORTS}"
+    else
+        echo "$TS_LEGACY_P2P_PORTS"
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -9035,7 +9578,7 @@ ts_m_install_preflight() {
             esac
         done < <(printf '%s\n' "$listing")
     done
-    ts_m_check_ln_listen_ports "$TS_M_IMPL" "$TS_M_UNIT"
+    ts_m_check_ln_listen_ports "$TS_M_IMPL" "$TS_M_UNIT" "$TS_OPT_PROFILE"
     if [[ ! -f "$TS_SCRIPT_PATH" ]] || [[ ! -r "$TS_SCRIPT_PATH" ]]; then
         ts_fail 2 E_USAGE usage "Run tunnelsats.sh from a file (not through a pipe): managed mode installs a copy of it"
     fi
@@ -9782,7 +10325,7 @@ ts_m_adopt_preflight() {
             esac
         done < <(printf '%s\n' "$listing")
     done
-    ts_m_check_ln_listen_ports "$TS_M_IMPL" "$TS_M_UNIT"
+    ts_m_check_ln_listen_ports "$TS_M_IMPL" "$TS_M_UNIT" "$TS_OPT_PROFILE"
     if [[ ! -f "$TS_SCRIPT_PATH" ]] || [[ ! -r "$TS_SCRIPT_PATH" ]]; then
         ts_fail 2 E_USAGE usage "Run tunnelsats.sh from a file (not through a pipe): managed mode installs a copy of it"
     fi
@@ -11170,7 +11713,7 @@ ts_v_check_nft() {
         ts_v_add nft_killswitch unsafe fail "table inet ${TS_M_NFT_TABLE} is missing"
         return 0
     fi
-    p2p_ports=$(ts_m_effective_p2p_ports "${TS_M_INV_IMPL:-}" "${TS_M_INV_UNIT:-}")
+    p2p_ports=$(ts_m_effective_p2p_ports "${TS_M_INV_IMPL:-}" "${TS_M_INV_UNIT:-}" "${TS_M_INV_PROFILE:-}")
     rsfile=$(mktemp) || rsfile=""
     if [[ -n "$rsfile" ]] && ts_m_render_ruleset "" 1 "$p2p_ports" > "$rsfile"; then
         ref=$(ts_m_nft_reference_listing "$rsfile") || ref=""
@@ -11186,10 +11729,16 @@ ts_v_check_nft() {
 }
 
 ts_v_check_slice() {
-    local cur="" live="" named=0 line
+    local cur="" live="" named=0 expected_named=6 p2p_ports="" line
     if ! cur=$(ts_m_slice_cgroup_id); then
         ts_v_add slice_id unsafe fail "${TS_M_SLICE} has no cgroup"
         return 0
+    fi
+    if [[ -n "${TS_M_INV_IMPL:-}" ]] && [[ -n "${TS_M_INV_UNIT:-}" ]]; then
+        p2p_ports=$(ts_m_effective_p2p_ports "$TS_M_INV_IMPL" "$TS_M_INV_UNIT" "${TS_M_INV_PROFILE:-}")
+        if [[ "$p2p_ports" == failclosed:* ]]; then
+            expected_named=5
+        fi
     fi
     live=$(ts_m_nft_live_listing) || live=""
     while IFS= read -r line; do
@@ -11197,12 +11746,12 @@ ts_v_check_slice() {
             named=$((named + 1))
         fi
     done < <(printf '%s\n' "$live")
-    if [[ "$named" -ne 4 ]]; then
-        ts_v_add slice_id unsafe fail "the rules name ${TS_M_SLICE} ${named} of 4 times (a stale cgroup id is listed as a number)"
+    if [[ "$named" -ne "$expected_named" ]]; then
+        ts_v_add slice_id unsafe fail "the rules name ${TS_M_SLICE} ${named} of ${expected_named} times (a stale cgroup id is listed as a number)"
     elif [[ -n "$TS_M_ATT_SLICE_ID" ]] && [[ "$cur" != "$TS_M_ATT_SLICE_ID" ]]; then
         ts_v_add slice_id unsafe fail "slice id ${cur} differs from the attested ${TS_M_ATT_SLICE_ID}"
     else
-        ts_v_add slice_id unsafe pass "${TS_M_SLICE} id ${cur}, named by all 4 slice rules"
+        ts_v_add slice_id unsafe pass "${TS_M_SLICE} id ${cur}, named by all ${expected_named} slice rules"
     fi
 }
 

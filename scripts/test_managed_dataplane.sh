@@ -487,6 +487,8 @@ table inet tunnelsats {
 		iifname "tunnelsatsv2" ct state established,related accept
 		iifname "tunnelsatsv2" tcp dport 9735 accept
 		iifname "tunnelsatsv2" counter drop
+		iifname != "lo" iifname != "tunnelsatsv2" socket cgroupv2 level 1 "tunnelsats.slice" ip saddr != @lan4 tcp dport { 9735, 9736 } counter drop
+		iifname != "lo" iifname != "tunnelsatsv2" socket cgroupv2 level 1 "tunnelsats.slice" ip6 saddr != @lan6 tcp dport { 9735, 9736 } counter drop
 		iifname != "lo" iifname != "tunnelsatsv2" ct state new socket cgroupv2 level 1 "tunnelsats.slice" tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x04000000
 	}
 }
@@ -495,16 +497,26 @@ EOF
 assert_equals "$expected_ruleset" "$SN_OUT" "Ruleset: the corrected design as one transaction (add, delete, define)"
 assert_equals "3" "$(printf '%s\n' "$SN_OUT" | grep -c 'ct state established,related ct direction reply ct mark and 0xff000000 == 0x04000000 return')" \
     "Ruleset: symmetric reply-only 0x04000000 bypass present in out, out6, and kill"
+assert_contains "$SN_OUT" 'iifname != "lo" iifname != "tunnelsatsv2" socket cgroupv2 level 1 "tunnelsats.slice" ip saddr != @lan4 tcp dport { 9735, 9736 } counter drop' \
+    "Ruleset: chain in drops direct non-LAN IPv4 inbound P2P traffic before TCP SYN-ACK"
+assert_contains "$SN_OUT" 'iifname != "lo" iifname != "tunnelsatsv2" socket cgroupv2 level 1 "tunnelsats.slice" ip6 saddr != @lan6 tcp dport { 9735, 9736 } counter drop' \
+    "Ruleset: chain in drops direct non-LAN IPv6 inbound P2P traffic before TCP SYN-ACK"
 assert_contains "$SN_OUT" 'iifname != "lo" iifname != "tunnelsatsv2" ct state new socket cgroupv2 level 1 "tunnelsats.slice" tcp dport != { 9735, 9736 } ct mark set ct mark and 0x00ffffff or 0x04000000' \
     "Ruleset: chain in marks non-loopback, non-tunnel, non-P2P inbound TCP connections with 0x04000000"
 
 run_snippet "$fx" 'ts_m_render_ruleset "system.slice" 1 | grep -c "socket cgroupv2 level 1 \"system.slice\""'
-assert_equals "4" "$SN_OUT" "Ruleset: the probe variant references the given cgroup in all four slice rules"
+assert_equals "6" "$SN_OUT" "Ruleset: the probe variant references the given cgroup in all six slice rules"
 run_snippet "$fx" 'ts_m_render_ruleset "bad\"slice" 1'
 assert_equals "1" "$SN_RC" "Ruleset: a cgroup path with a quote is refused"
 run_snippet "$fx" 'ts_m_render_ruleset "" 1 "9735, 9736, 9737"'
 assert_equals "0" "$SN_RC" "Ruleset: custom P2P port exclusion list renders cleanly"
+assert_contains "$SN_OUT" 'tcp dport { 9735, 9736, 9737 } counter drop' "Ruleset: chain in drops extra configured P2P ports from non-LAN sources"
 assert_contains "$SN_OUT" 'tcp dport != { 9735, 9736, 9737 }' "Ruleset: chain in excludes extra configured P2P ports from TS_M_REPLY_MARK"
+run_snippet "$fx" 'ts_m_render_ruleset "" 1 "failclosed:9735, 9736, 9737"'
+assert_equals "0" "$SN_RC" "Ruleset: failclosed P2P port list renders cleanly"
+assert_contains "$SN_OUT" 'tcp dport { 9735, 9736, 9737 } counter drop' "Ruleset: failclosed mode keeps non-LAN P2P drop rules"
+assert_not_contains "$SN_OUT" 'ct mark set ct mark and 0x00ffffff or 0x04000000' "Ruleset: failclosed mode omits TS_M_REPLY_MARK marking rule in chain in"
+assert_equals "5" "$(printf '%s\n' "$SN_OUT" | grep -c 'socket cgroupv2 level 1 "tunnelsats.slice"')" "Ruleset: failclosed mode has 5 slice rules"
 run_snippet "$fx" 'ts_m_render_ruleset "" 1 "9735; drop"'
 assert_equals "1" "$SN_RC" "Ruleset: invalid P2P port list syntax is refused"
 run_snippet "$fx" 'ts_m_render_ruleset "" 1 "70000"'
@@ -518,9 +530,9 @@ sed -i "0,/socket cgroupv2 level 1 \"tunnelsats.slice\"/s//socket cgroupv2 level
 TS_V_ID=(); TS_V_CLASS=(); TS_V_RESULT=(); TS_V_DETAIL=(); TS_M_ATT_SLICE_ID=""
 ts_v_check_slice
 printf "%s:%s\n" "${TS_V_RESULT[0]}" "${TS_V_DETAIL[0]}"'
-assert_contains "$SN_OUT" "pass:tunnelsats.slice id " "Slice check: passes when all 4 slice rules name tunnelsats.slice"
-assert_contains "$SN_OUT" "named by all 4 slice rules" "Slice check: pass detail confirms all 4 slice rules"
-assert_contains "$SN_OUT" "fail:the rules name tunnelsats.slice 3 of 4 times" "Slice check: fails when 1 of 4 slice rules degrades to a numeric cgroup id"
+assert_contains "$SN_OUT" "pass:tunnelsats.slice id " "Slice check: passes when all 6 slice rules name tunnelsats.slice"
+assert_contains "$SN_OUT" "named by all 6 slice rules" "Slice check: pass detail confirms all 6 slice rules"
+assert_contains "$SN_OUT" "fail:the rules name tunnelsats.slice 5 of 6 times" "Slice check: fails when 1 of 6 slice rules degrades to a numeric cgroup id"
 
 run_snippet "$fx" 'ts_m_render_killswitch_unit lnd.service 1001'
 assert_contains "$SN_OUT" "Type=oneshot" "Kill switch unit: oneshot"
@@ -2730,6 +2742,86 @@ preflight "$fx"
 assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: bare extra P2P port (listen=9738) is refused while loopback 9739 is ignored"
 assert_contains "$doc" "9738" "Preflight: bare extra P2P listener refusal names port 9738"
 assert_not_contains "$doc" "9739" "Preflight: loopback P2P listener 127.0.0.1:9739 is not flagged"
+
+# Additional P2P listener discovery vectors: bare IP, quoted/commented values, INI section scoping,
+# ephemeral :0 port, CLN include + wss:, unreadable CLN include, opaque shell ExecStart, live cmdline, LIT lnd.configfile
+printf '[Application Options]\nlisten=0.0.0.0\n[watchtower]\nlisten=0.0.0.0:9911\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_contains "$SN_OUT" "PREFLIGHT_OK" "Preflight: bare listen=0.0.0.0 defaults to 9735 and [watchtower] listen is not misclassified as P2P"
+
+printf '[Application Options]\nlisten=0.0.0.0\nlisten="0.0.0.0:9737" # extra peer\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: quoted and inline-commented extra P2P listener 9737 is refused"
+assert_contains "$doc" "9737" "Preflight: quoted/commented extra P2P refusal names 9737"
+
+printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=0.0.0.0:0\n' > "$fx/fs/home/bitcoin/.lnd/lnd.conf"
+preflight "$fx"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: ephemeral clearnet P2P port (listen=0.0.0.0:0) is refused fail-closed"
+run_snippet "$fx" 'ts_m_effective_p2p_ports lnd lnd.service'
+assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: ephemeral P2P port triggers failclosed reply bypass suppression"
+
+# CLN include directive + wss: websocket listener + unreadable include fail-closed
+fx_cln=$(new_fixture pf-cln-include)
+echo "loaded" > "$fx_cln/state/unit_lightningd.service_LoadState"
+echo "bitcoin" > "$fx_cln/state/unit_lightningd.service_User"
+mkdir -p "$fx_cln/fs/home/bitcoin/.lightning"
+printf 'bind-addr=0.0.0.0:9735\ninclude extra.conf\n' > "$fx_cln/fs/home/bitcoin/.lightning/config"
+printf 'bind-addr=wss:0.0.0.0:9737\n' > "$fx_cln/fs/home/bitcoin/.lightning/extra.conf"
+preflight "$fx_cln" "TS_OPT_IMPL=cln;"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: CLN extra wss: P2P listener inside included file is refused"
+assert_contains "$doc" "9737" "Preflight: CLN include refusal names port 9737"
+run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
+assert_equals "9735, 9736, 9737" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports follows CLN include and strips wss:"
+rm -f "$fx_cln/fs/home/bitcoin/.lightning/extra.conf"
+preflight "$fx_cln" "TS_OPT_IMPL=cln;"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: unreadable CLN include is refused fail-closed"
+run_snippet "$fx_cln" 'ts_m_effective_p2p_ports cln lightningd.service'
+assert_equals "failclosed:9735, 9736" "$SN_OUT" "Defense-in-depth: unreadable CLN include triggers failclosed mode"
+
+# Opaque shell ExecStart + live /proc/<MainPID>/cmdline discovery
+fx_exec=$(preflight_fixture opaque-exec)
+printf '{ path=/bin/sh ; argv[]=/bin/sh -c '\''/usr/local/bin/lnd --listen=0.0.0.0:9735 --listen=0.0.0.0:9738'\'' ; ignore_errors=no ; start_time=[n/a] }\n' > "$fx_exec/state/unit_lnd.service_ExecStart"
+preflight "$fx_exec"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: opaque shell ExecStart is refused fail-closed"
+run_snippet "$fx_exec" 'ts_m_effective_p2p_ports lnd lnd.service'
+assert_equals "failclosed:9735, 9736, 9738" "$SN_OUT" "Defense-in-depth: opaque shell ExecStart defensively extracts 9738 AND marks failclosed"
+echo "4242" > "$fx_exec/state/unit_lnd.service_MainPID"
+mkdir -p "$fx_exec/fs/proc/4242"
+printf '/usr/local/bin/lnd\0--listen=0.0.0.0:9735\0--listen=0.0.0.0:9741\0' > "$fx_exec/fs/proc/4242/cmdline"
+run_snippet "$fx_exec" 'ts_m_effective_p2p_ports lnd lnd.service'
+assert_equals "failclosed:9735, 9736, 9738, 9741" "$SN_OUT" "Defense-in-depth: live /proc/<MainPID>/cmdline extracts runtime-expanded listener 9741"
+
+# LIT lit.conf referencing external lnd.configfile
+fx_lit=$(new_fixture pf-lit-lndconf)
+echo "loaded" > "$fx_lit/state/unit_litd.service_LoadState"
+echo "bitcoin" > "$fx_lit/state/unit_litd.service_User"
+mkdir -p "$fx_lit/fs/home/bitcoin/.lit" "$fx_lit/fs/etc/lnd"
+printf 'lnd.configfile=/etc/lnd/lnd.conf\n' > "$fx_lit/fs/home/bitcoin/.lit/lit.conf"
+printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=0.0.0.0:9742\n' > "$fx_lit/fs/etc/lnd/lnd.conf"
+preflight "$fx_lit" "TS_OPT_IMPL=lit;"
+assert_json "$doc" 'd["errors"][0]["code"]' "E_LN_PORT" "Preflight: LIT lnd.configfile extra P2P port 9742 is refused"
+run_snippet "$fx_lit" 'ts_m_effective_p2p_ports lit litd.service'
+assert_equals "9735, 9736, 9742" "$SN_OUT" "Defense-in-depth: ts_m_effective_p2p_ports follows LIT lnd.configfile to find 9742"
+
+# Legacy ts_legacy_p2p_ports inspects systemd ExecStart flags and custom --configfile paths
+fx_leg=$(preflight_fixture legacy-exec)
+mkdir -p "$fx_leg/fs/opt/custom-lnd"
+printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=0.0.0.0:9743\n' > "$fx_leg/fs/opt/custom-lnd/lnd.conf"
+printf '{ path=/usr/local/bin/lnd ; argv[]=/usr/local/bin/lnd --configfile=/opt/custom-lnd/lnd.conf --listen=0.0.0.0:9744 ; ignore_errors=no ; start_time=[n/a] }\n' > "$fx_leg/state/unit_lnd.service_ExecStart"
+run_snippet "$fx_leg" 'ts_legacy_p2p_ports'
+assert_equals "9735, 9736, 9743, 9744" "$SN_OUT" "Legacy discovery: ts_legacy_p2p_ports discovers custom --configfile (9743) and ExecStart --listen (9744)"
+
+# Slice check with failclosed ruleset (5 slice rules) passes when inventory unit is unverified
+fx_fc=$(preflight_fixture slice-fc)
+mkdir -p "$fx_fc/fs/home/bitcoin/.lnd"
+printf '[Application Options]\nlisten=0.0.0.0:9735\nlisten=0.0.0.0:0\n' > "$fx_fc/fs/home/bitcoin/.lnd/lnd.conf"
+run_snippet "$fx_fc" 'TS_M_INV_IMPL=lnd; TS_M_INV_UNIT=lnd.service; TS_M_INV_PROFILE=baremetal
+ts_m_killswitch_apply baremetal lnd lnd.service 1001 0 >/dev/null
+TS_V_ID=(); TS_V_CLASS=(); TS_V_RESULT=(); TS_V_DETAIL=(); TS_M_ATT_SLICE_ID=""
+ts_v_check_slice
+printf "%s:%s\n" "${TS_V_RESULT[0]}" "${TS_V_DETAIL[0]}"'
+assert_contains "$SN_OUT" "pass:tunnelsats.slice id " "Slice check (failclosed): passes with 5 slice rules when reply marking is suppressed"
+assert_contains "$SN_OUT" "named by all 5 slice rules" "Slice check (failclosed): reports all 5 slice rules"
 fx=$(preflight_fixture systemd)
 rm -rf "$fx/fs/run/systemd/system"
 preflight "$fx"
