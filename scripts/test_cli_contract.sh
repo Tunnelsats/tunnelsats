@@ -362,9 +362,13 @@ for umbrel_cmd in install uninstall status restart; do
     run_cli bash "$SCRIPT_UNDER_TEST" "$umbrel_cmd" --platform umbrel
     assert_equals 1 "$CLI_RC" "$umbrel_cmd --platform umbrel fails closed (exit 1)"
     assert_contains "$CLI_ERR" "Umbrel is not supported by tunnelsats.sh" "$umbrel_cmd --platform umbrel explains Umbrel is unsupported"
+    assert_contains "$CLI_ERR" "Official Umbrel App Store" "$umbrel_cmd --platform umbrel points to Official Umbrel App Store"
+    assert_contains "$CLI_ERR" "https://apps.umbrel.com/app/tunnelsats" "$umbrel_cmd --platform umbrel includes Official Umbrel App Store URL"
     assert_contains "$CLI_ERR" "Community App Store" "$umbrel_cmd --platform umbrel points to Community App Store"
     assert_contains "$CLI_ERR" "https://github.com/Tunnelsats/ts-umbrel-app" "$umbrel_cmd --platform umbrel includes Community App Store URL"
-    assert_contains "$CLI_ERR" "https://tunnelsats.com/guide" "$umbrel_cmd --platform umbrel points to the guide"
+    assert_contains "$CLI_ERR" "https://tunnelsats.com/guide?os=umbrel" "$umbrel_cmd --platform umbrel points to the Umbrel guide"
+    assert_not_contains "$CLI_ERR" "PR #4919" "$umbrel_cmd --platform umbrel does not mention stale PR #4919"
+    assert_not_contains "$CLI_ERR" "review pending" "$umbrel_cmd --platform umbrel does not say review pending"
 done
 
 umbrel_marker_root="$TMP_ROOT/umbrel_marker_root"
@@ -374,7 +378,13 @@ for umbrel_cmd in install uninstall status restart pre-check; do
     run_cli env TS_FS_ROOT="$umbrel_marker_root" bash "$SCRIPT_UNDER_TEST" "$umbrel_cmd"
     assert_equals 1 "$CLI_RC" "$umbrel_cmd on /opt/umbreld/package.json marker alone fails closed (exit 1)"
     assert_contains "$CLI_ERR" "Umbrel is not supported by tunnelsats.sh" "$umbrel_cmd on /opt/umbreld/package.json marker explains Umbrel is unsupported"
-    assert_contains "$CLI_ERR" "https://tunnelsats.com/guide" "$umbrel_cmd on /opt/umbreld/package.json marker points to the guide"
+    assert_contains "$CLI_ERR" "Official Umbrel App Store" "$umbrel_cmd on /opt/umbreld/package.json marker points to Official Umbrel App Store"
+    assert_contains "$CLI_ERR" "https://apps.umbrel.com/app/tunnelsats" "$umbrel_cmd on /opt/umbreld/package.json marker includes Official Umbrel App Store URL"
+    assert_contains "$CLI_ERR" "Community App Store" "$umbrel_cmd on /opt/umbreld/package.json marker points to Community App Store"
+    assert_contains "$CLI_ERR" "https://github.com/Tunnelsats/ts-umbrel-app" "$umbrel_cmd on /opt/umbreld/package.json marker includes Community App Store URL"
+    assert_contains "$CLI_ERR" "https://tunnelsats.com/guide?os=umbrel" "$umbrel_cmd on /opt/umbreld/package.json marker points to the Umbrel guide"
+    assert_not_contains "$CLI_ERR" "PR #4919" "$umbrel_cmd on /opt/umbreld/package.json marker does not mention stale PR #4919"
+    assert_not_contains "$CLI_ERR" "review pending" "$umbrel_cmd on /opt/umbreld/package.json marker does not say review pending"
 done
 
 # Mixed markers (/home/admin/config.scripts + /opt/umbreld/package.json): must still fail closed on Umbrel
