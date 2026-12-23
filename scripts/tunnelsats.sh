@@ -2439,13 +2439,20 @@ EOF
 ts_write_splitting_processes_script() {
     local impl="${1:-${LN_IMPL:-}}"
     local dest="${2:-/etc/wireguard/tunnelsats-splitting-processes.sh}"
-    local rendered
+    local rendered tmp_dest
     rendered=$(ts_render_splitting_processes_script "$impl") || {
         print_error "Unsupported Lightning implementation '${impl}' for splitting script"
         return 1
     }
-    printf '%s\n' "$rendered" > "$dest"
-    chmod +x "$dest"
+    tmp_dest=$(mktemp "${dest}.XXXXXX") || {
+        print_error "Failed to create temporary file for splitting script at '${dest}'"
+        return 1
+    }
+    if ! printf '%s\n' "$rendered" > "$tmp_dest" || ! chmod 0755 "$tmp_dest" || ! mv -f "$tmp_dest" "$dest"; then
+        rm -f "$tmp_dest" 2>/dev/null || true
+        print_error "Failed to write splitting script to '${dest}'"
+        return 1
+    fi
 }
 
 configure_lightning() {

@@ -1306,6 +1306,33 @@ test_splitting_processes_script_scoped_to_impl() {
         fail_count=$((fail_count + 1))
     fi
 
+    # 6. Failed write (missing parent dir and simulated printf failure under || return 1)
+    set +e
+    bash -c "source \"$SCRIPT_UNDER_TEST\"; ts_write_splitting_processes_script lnd \"$tmp/missing-dir/split.sh\" || exit 1" &>/dev/null
+    status=$?
+    set -e
+    assert_status 1 "$status" "ts_write_splitting_processes_script returns non-zero when target directory is missing"
+
+    out_script="$tmp/split-atomic.sh"
+    echo "# previous valid script" > "$out_script"
+    set +e
+    bash -c "
+        source \"$SCRIPT_UNDER_TEST\"
+        printf() { return 1; }
+        ts_write_splitting_processes_script lnd \"$out_script\" || exit 1
+    " &>/dev/null
+    status=$?
+    set -e
+    assert_status 1 "$status" "ts_write_splitting_processes_script returns non-zero when printf fails even under ||"
+    assert_log_contains "$out_script" "# previous valid script" "Failed printf preserves previous splitting script atomically"
+    if ! ls "$tmp"/split-atomic.sh.* &>/dev/null; then
+        echo "PASS: Failed printf cleans up temporary splitting script files"
+        pass_count=$((pass_count + 1))
+    else
+        echo "FAIL: Failed printf left temporary splitting script files behind"
+        fail_count=$((fail_count + 1))
+    fi
+
     rm -rf "$tmp"
 }
 test_splitting_processes_script_scoped_to_impl
