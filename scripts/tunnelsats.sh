@@ -2407,6 +2407,54 @@ EOF
     print_success "DNS resolver watchdog configured"
 }
 
+ts_splitting_process_name() {
+    case "${1:-}" in
+        lnd) echo "lnd" ;;
+        cln) echo "lightningd" ;;
+        lit) echo "litd" ;;
+        *) return 1 ;;
+    esac
+}
+
+ts_render_splitting_processes_script() {
+    local impl="${1:-${LN_IMPL:-}}"
+    local proc_name
+    proc_name=$(ts_splitting_process_name "$impl") || return 1
+    cat <<EOF
+#!/bin/sh
+# add configured Lightning pid(s) (${impl}) to cgroup
+pgrep -x ${proc_name} | while IFS= read -r pid; do
+  [ -n "\$pid" ] && echo "\$pid" >> /sys/fs/cgroup/net_cls/splitted_processes/tasks 2>/dev/null
+done
+count=\$(wc -l < /sys/fs/cgroup/net_cls/splitted_processes/tasks 2>/dev/null | tr -d '[:space:]')
+count=\${count:-0}
+if [ "\$count" -eq 0 ]; then
+  echo "> no available lightning processes available for tunneling"
+else
+  echo "> \${count} Process(es) successfully excluded"
+fi
+EOF
+}
+
+ts_write_splitting_processes_script() {
+    local impl="${1:-${LN_IMPL:-}}"
+    local dest="${2:-/etc/wireguard/tunnelsats-splitting-processes.sh}"
+    local rendered tmp_dest
+    rendered=$(ts_render_splitting_processes_script "$impl") || {
+        print_error "Unsupported Lightning implementation '${impl}' for splitting script"
+        return 1
+    }
+    tmp_dest=$(mktemp "${dest}.XXXXXX") || {
+        print_error "Failed to create temporary file for splitting script at '${dest}'"
+        return 1
+    }
+    if ! printf '%s\n' "$rendered" > "$tmp_dest" || ! chmod 0755 "$tmp_dest" || ! mv -f "$tmp_dest" "$dest"; then
+        rm -f "$tmp_dest" 2>/dev/null || true
+        print_error "Failed to write splitting script to '${dest}'"
+        return 1
+    fi
+}
+
 configure_lightning() {
     print_info "Configuring ${LN_IMPL} for tunneling..."
     
@@ -2496,21 +2544,9 @@ EOF
 
     systemctl daemon-reload
     
-    # Create splitting processes script
-    cat > /etc/wireguard/tunnelsats-splitting-processes.sh << 'EOF'
-#!/bin/sh
-# add Lightning pid(s) to cgroup
-pgrep -x lnd | xargs -I % sh -c 'echo % >> /sys/fs/cgroup/net_cls/splitted_processes/tasks' &> /dev/null
-pgrep -x lightningd | xargs -I % sh -c 'echo % >> /sys/fs/cgroup/net_cls/splitted_processes/tasks' &> /dev/null
-pgrep -x litd | xargs -I % sh -c 'echo % >> /sys/fs/cgroup/net_cls/splitted_processes/tasks' &> /dev/null
-count=$(cat /sys/fs/cgroup/net_cls/splitted_processes/tasks | wc -l)
-if [ $count -eq 0 ];then
-  echo "> no available lightning processes available for tunneling"
-else
-  echo "> ${count} Process(es) successfully excluded"
-fi
-EOF
-    chmod +x /etc/wireguard/tunnelsats-splitting-processes.sh
+    # Create splitting processes script scoped to the configured LN_IMPL so co-installed
+    # daemons (e.g. non-integrated litd alongside lnd) are not moved into the cgroup mid-connection.
+    ts_write_splitting_processes_script "$LN_IMPL" /etc/wireguard/tunnelsats-splitting-processes.sh || return 1
     
     # Create systemd service for splitting processes
     cat > /etc/systemd/system/tunnelsats-splitting-processes.service << EOF
