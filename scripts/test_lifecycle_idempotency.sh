@@ -1222,6 +1222,94 @@ EOF
 }
 test_uninstall_restores_legacy_ipv6_on_docker_and_nondocker
 
+# ---------------------------------------------------------------------------
+# TEST GROUP: Legacy Splitting Script Scoping (non-integrated litd safety)
+# ---------------------------------------------------------------------------
+echo ""
+echo "--- Group: Legacy Splitting Script Scoping ---"
+
+test_splitting_processes_script_scoped_to_impl() {
+    local tmp out_script status proc_name
+    tmp=$(mktemp -d)
+
+    # 1. Exact binary mapping for supported implementations and fail-closed on invalid
+    proc_name=$(bash -c "source \"$SCRIPT_UNDER_TEST\"; ts_splitting_process_name lnd")
+    assert_equals "lnd" "$proc_name" "ts_splitting_process_name maps lnd -> lnd"
+    proc_name=$(bash -c "source \"$SCRIPT_UNDER_TEST\"; ts_splitting_process_name cln")
+    assert_equals "lightningd" "$proc_name" "ts_splitting_process_name maps cln -> lightningd"
+    proc_name=$(bash -c "source \"$SCRIPT_UNDER_TEST\"; ts_splitting_process_name lit")
+    assert_equals "litd" "$proc_name" "ts_splitting_process_name maps lit -> litd"
+
+    set +e
+    bash -c "source \"$SCRIPT_UNDER_TEST\"; ts_splitting_process_name ''" &>/dev/null
+    status=$?
+    set -e
+    assert_status 1 "$status" "ts_splitting_process_name fails closed on empty impl"
+
+    set +e
+    bash -c "source \"$SCRIPT_UNDER_TEST\"; ts_splitting_process_name unknown" &>/dev/null
+    status=$?
+    set -e
+    assert_status 1 "$status" "ts_splitting_process_name fails closed on unknown impl"
+
+    # 2. Rendered script for lnd targets ONLY lnd (never non-integrated litd or lightningd)
+    out_script="$tmp/split-lnd.sh"
+    bash -c "source \"$SCRIPT_UNDER_TEST\"; ts_write_splitting_processes_script lnd \"$out_script\"" &>/dev/null
+    assert_status 0 "$?" "ts_write_splitting_processes_script succeeds for lnd"
+    if [[ -x "$out_script" ]]; then
+        echo "PASS: Generated lnd splitting script is executable"
+        pass_count=$((pass_count + 1))
+    else
+        echo "FAIL: Generated lnd splitting script is not executable"
+        fail_count=$((fail_count + 1))
+    fi
+    set +e
+    sh -n "$out_script" &>/dev/null
+    status=$?
+    set -e
+    assert_status 0 "$status" "Generated lnd splitting script passes POSIX sh -n syntax check"
+    assert_log_contains "$out_script" "pgrep -x lnd" "lnd splitting script matches lnd"
+    assert_log_not_contains "$out_script" "pgrep -x litd" "lnd splitting script does NOT hijack non-integrated litd"
+    assert_log_not_contains "$out_script" "pgrep -x lightningd" "lnd splitting script does NOT hijack lightningd"
+    assert_log_not_contains "$out_script" "&>" "lnd splitting script avoids bashism '&>' under #!/bin/sh"
+
+    # 3. Rendered script for cln targets ONLY lightningd
+    out_script="$tmp/split-cln.sh"
+    bash -c "source \"$SCRIPT_UNDER_TEST\"; ts_write_splitting_processes_script cln \"$out_script\"" &>/dev/null
+    sh -n "$out_script" &>/dev/null
+    assert_status 0 "$?" "Generated cln splitting script passes POSIX sh -n syntax check"
+    assert_log_contains "$out_script" "pgrep -x lightningd" "cln splitting script matches lightningd"
+    assert_log_not_contains "$out_script" "pgrep -x lnd" "cln splitting script does NOT match lnd"
+    assert_log_not_contains "$out_script" "pgrep -x litd" "cln splitting script does NOT hijack non-integrated litd"
+
+    # 4. Rendered script for integrated lit targets ONLY litd
+    out_script="$tmp/split-lit.sh"
+    bash -c "source \"$SCRIPT_UNDER_TEST\"; ts_write_splitting_processes_script lit \"$out_script\"" &>/dev/null
+    sh -n "$out_script" &>/dev/null
+    assert_status 0 "$?" "Generated lit splitting script passes POSIX sh -n syntax check"
+    assert_log_contains "$out_script" "pgrep -x litd" "lit splitting script matches litd"
+    assert_log_not_contains "$out_script" "pgrep -x lnd" "lit splitting script does NOT match lnd"
+    assert_log_not_contains "$out_script" "pgrep -x lightningd" "lit splitting script does NOT match lightningd"
+
+    # 5. Fail-closed on unsupported impl leaves no file written
+    out_script="$tmp/split-invalid.sh"
+    set +e
+    bash -c "source \"$SCRIPT_UNDER_TEST\"; ts_write_splitting_processes_script bogus \"$out_script\"" &>/dev/null
+    status=$?
+    set -e
+    assert_status 1 "$status" "ts_write_splitting_processes_script fails closed on unsupported impl"
+    if [[ ! -e "$out_script" ]]; then
+        echo "PASS: Unsupported impl does not create splitting script"
+        pass_count=$((pass_count + 1))
+    else
+        echo "FAIL: Unsupported impl unexpectedly created splitting script"
+        fail_count=$((fail_count + 1))
+    fi
+
+    rm -rf "$tmp"
+}
+test_splitting_processes_script_scoped_to_impl
+
 echo ""
 echo "--------------------------------"
 echo "Passed: $pass_count"
